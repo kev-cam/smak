@@ -5,6 +5,121 @@ hypothesis. Tick off (replace `- [ ]` with `- [x]`) when fixed.
 
 ## Open
 
+<!-- The next four were found on 2026-12-01 by a review of xpra-tools b90ade4
+     (its top Makefile now runs $(MAKE) -C xpra-view), and reproduced on
+     clevo-lx with the installed smak (main 7ed4a52 code) against GNU make. -->
+
+### A recipe line that starts with `$(MAKE)` and goes on in the shell is not run, and counts as a success
+
+- [ ] **Symptom:** a line such as `$(MAKE) -C sub fail || exit 1`, or
+  `@$(MAKE) -C sub fail || { echo failed; exit 1; }`: sequential smak echoes
+  it (when it has no `@`) and goes on to the next line without running the
+  sub-make at all, and the build ends with status 0. GNU make runs the
+  sub-make, sees it fail, runs the rest of the line and stops. `smak -j4`
+  stopped as make does.
+- **Repro:**
+  ```
+  # Makefile
+  all:
+  	@$(MAKE) -C sub fail || { echo "(failed)"; exit 1; }
+  	@echo NEXT
+  # sub/Makefile
+  fail:
+  	@touch ../ran; exit 1
+  ```
+  `smak`: prints `NEXT`, status 0, and `ran` is not made. make: `ran`
+  made, `(failed)`, status 2.
+- **Cause (a reading of the code):** `is_recursive_make` (Smak.pm:731)
+  takes any line that starts with a make command and has `-C` or `-f`
+  anywhere for a recursive make, whatever follows it, and
+  `is_builtin_command` (Smak.pm:773) then keeps it from the shell: smak
+  handles `make -C sub fail || { ... }` itself, the shell operators as part
+  of the make command.
+- **Workaround:** do not start such a line with `$(MAKE)`:
+  `@if true; then $(MAKE) -C sub fail || { ...; }; fi` (xpra-tools'
+  Makefile does this).
+- **Fix idea:** a line with shell operators after the make command (`||`,
+  `&&`, `;`, `|`, `{`, redirections, backquotes) is not a plain recursive
+  make: `is_recursive_make` should refuse it, so that it goes to the shell
+  as with make.
+
+### Under -j the next recipe line runs after a line that ran `$(MAKE)` failed
+
+- [ ] **Symptom:** with `smak -jN`, when a recipe line that runs `$(MAKE)`
+  fails, the failure is reported ("Job failed: all (exit 1)") but the
+  recipe's next line still runs; the build ends with status 1. GNU make
+  (with or without -j) and sequential smak stop at the failed line. The
+  reverse of the entry still open under "Failures in recipes" below (under
+  -j a `$(MAKE)` line is started although an earlier line failed).
+- **Repro:**
+  ```
+  # Makefile
+  all:
+  	@true && $(MAKE) -C sub fail
+  	@echo NEXT
+  # sub/Makefile
+  fail:
+  	@exit 1
+  ```
+  `smak -j4` prints the failure, then `NEXT`, status 1; make, make -j4 and
+  smak stop before `NEXT`.
+- **Also seen:** xpra-tools' top Makefile at b90ade4 with its xpra-view
+  check moved from its prerequisite `xpra-view-installable` back into the
+  `install` recipe (`@if [ "$(XPRA_VIEW)" != no ]; then $(MAKE) -C xpra-view
+  installable; fi`, then the dependency check): under `smak -j4` a failed
+  check went on to the dependency check, every time, and with a terminal
+  and a missing dependency waited for ever at its prompt (a smak-server and
+  its workers were left). A two-line Makefile of that form (the `if`, the
+  sub-make failing slowly, on its second recipe line) stops, so what
+  triggers it there is not known.
+- **Workaround:** put the check in a prerequisite (xpra-tools does): a
+  failed prerequisite stops the target under smak -j too. `@if true; then
+  $(MAKE) -C sub fail || { echo failed >&2; exit 1; }; fi` also stopped
+  under `smak -j4`.
+
+### A line that starts with `$(MAKE)`: "make" becomes "smak" in its arguments; under -j a variable given there arrives empty
+
+- [ ] **Symptom:** on a recipe line that starts with `$(MAKE)`, sequential
+  smak rewrites the word `make` everywhere on the line, in the arguments
+  too: a value `/p/review-make-x/q` reaches the sub-make as
+  `/p/review-smak-x/q`. Under `smak -j2` a variable given on that line
+  arrives empty. A variable given to the top smak on its command line
+  arrives in both, and a line that does not start with `$(MAKE)`
+  (`@true && $(MAKE) ...`) passes the value as it is, with or without -j.
+- **Repro:**
+  ```
+  # Makefile
+  P = /p/review-make-x/q
+  all:
+  	$(MAKE) -C sub show P=$(P)
+  # sub/Makefile
+  show:
+  	@echo "P=[$(P)] Q=[$(Q)]"
+  ```
+  `make Q=c` and `make -j2 Q=c`: `P=[/p/review-make-x/q] Q=[c]`;
+  `smak Q=c`: `P=[/p/review-smak-x/q] Q=[c]`; `smak -j2 Q=c`:
+  `P=[] Q=[c]`.
+- **Cause (the first half, a reading of the code):** Smak.pm:7623,
+  `$normalized_cmd =~ s/\bmake\b/smak/g;`, meant for the command word only.
+  The -j half has not been looked into.
+- **Fix idea:** rewrite only the command word at the start of the line (the
+  expansion of `$(MAKE)`).
+
+### `$(abspath)` of a path whose directory does not exist is left relative, and not normalised
+
+- [ ] **Symptom:** `$(abspath nothere/b)` is `nothere/b`, and
+  `$(abspath ./x/../y)` is `./x/../y`, when `nothere` and `x` do not exist;
+  GNU make gives `$(CURDIR)/nothere/b` and `$(CURDIR)/y`. `$(abspath .)` is
+  right. So `$(abspath $(DESTDIR))` for a staging directory not made yet
+  stays relative.
+- **Repro:** `printf 'all:\n\t@echo "[$(abspath nothere/b)] [$(abspath ./x/../y)]"\n' > Makefile; smak`
+- **Cause:** Smak.pm:2565, `abs_path($path) // $path`: Cwd::abs_path needs
+  the path's directory to exist, and it resolves symbolic links, which GNU
+  make's abspath does not (that is realpath's job).
+- **Fix idea:** do it on the text, as make does: put `$(CURDIR)/` before a
+  relative path, then take out `.` and `..` components and repeated
+  slashes, without asking the file system.
+
 ### `FORCE:` with no recipe is dropped in a sub-make under -j: a write-if-changed header is never remade
 
 - [ ] **Symptom (clevo-lx, 2026-11-27):** TightVNC's `hw/vnc/Makefile` has

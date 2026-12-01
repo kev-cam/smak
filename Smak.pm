@@ -728,6 +728,36 @@ sub runs_sub_make {
     return 0;
 }
 
+# $(abspath) of one name: make it absolute against $base, then drop "."
+# components, resolve ".." textually and squeeze repeated slashes.
+sub text_abspath {
+    my ($path, $base) = @_;
+    $path = "$base/$path" unless $path =~ m{^/};
+    my @out;
+    for my $c (split m{/+}, $path) {
+        next if $c eq '' || $c eq '.';
+        if ($c eq '..') { pop @out; next; }
+        push @out, $c;
+    }
+    return '/' . join('/', @out);
+}
+
+# True if a command (one && part of a recipe line) has shell syntax that a
+# sub-make run in-process cannot honour: `make -C sub x || exit 1`,
+# `make -C sub x; echo`, `make -C sub x > log`, `{ ...; }`, backquotes.
+# Such a line goes to the shell, as with make. Quoted text and make
+# variable references ($(V), ${V}) are not looked at.
+sub has_shell_syntax {
+    my ($cmd) = @_;
+    return 0 unless defined $cmd;
+    my $c = $cmd;
+    $c =~ s/'[^']*'//g;
+    $c =~ s/"(?:[^"\\]|\\.)*"//g;
+    1 while $c =~ s/\$\$?[({][^(){}]*[)}]//g;
+    return 1 if $c =~ /[;|<>`&(){}]/;
+    return 0;
+}
+
 sub is_recursive_make {
     my ($cmd) = @_;
     return 0 unless defined $cmd;
@@ -739,6 +769,9 @@ sub is_recursive_make {
         $line =~ s/^\s+|\s+$//g;
         next unless $line =~ /\S/;
         $line = normalize_cd_make($line);
+        # Every && part must be a plain command: `$(MAKE) -C sub x || exit 1`
+        # needs the shell (bugs.md: a $(MAKE) line going on in the shell)
+        return 0 if grep { has_shell_syntax($_) } split /\s+&&\s+/, $line;
         # Match recursive make/smak invocations with -C or -f flags.
         # Patterns matched:
         #   make -f file target          (literal command)
@@ -785,6 +818,7 @@ sub is_builtin_command {
             $line =~ s/^\s*[@+-]+//;
             $line =~ s/^\s+|\s+$//g;
             next unless $line =~ /\S/;
+            return 0 if has_shell_syntax($line);
             my $first = (split(/\s+/, $line))[0] || '';
             unless ($first =~ /^(rm|mkdir|echo|true|false|cd|:)$/) {
                 return 0;  # Non-builtin line found
@@ -794,7 +828,10 @@ sub is_builtin_command {
     }
     my @words = split(/\s+/, $clean_cmd);
     my $first_cmd = $words[0] || '';
-    if ($first_cmd =~ /^(rm|mkdir|echo|true|false|cd|:)$/) {
+    # `true && $(MAKE) -C sub x` is not a builtin: execute_builtin would
+    # refuse it, and under -j the recipe's later lines ran here at once
+    # (bugs.md: the next line runs after a $(MAKE) line failed)
+    if ($first_cmd =~ /^(rm|mkdir|echo|true|false|cd|:)$/ && !has_shell_syntax($clean_cmd)) {
         return 1;
     }
 
@@ -1403,6 +1440,12 @@ sub execute_command_sequential {
     for my $part (@command_parts) {
         $part =~ s/^\s+|\s+$//g;  # Trim whitespace
         $part =~ s/^[@+-]+//;      # Strip @ (silent) and - (ignore errors) prefixes
+        if (has_shell_syntax($part)) {
+            # `smak -C sub x || { ...; }`: the shell runs it, not us
+            $found_non_recursive = 1;
+            push @non_recursive_parts, $part;
+            next;
+        }
         # Match: smak -C <dir> <target> or make -C <dir> <target>
         # Also match relative paths like ../smak or ./smak
         # Also match shell variable syntax like ${USR_SMAK_SCRIPT:-smak}
@@ -1461,8 +1504,15 @@ sub execute_command_sequential {
                     die "Cannot fork for recursive make: $!\n" unless defined $pid;
 
                     if ($pid == 0) {
-                        # Child: disposable process handles sub-makefile
-                        set_cmd_goals(grep { !/=/ } split ' ', $subtarget);
+                        # Child: disposable process handles sub-makefile.
+                        # `show P=abc -s`: P=abc is a command-line variable of
+                        # the sub-make, not a goal (bugs.md: under -j a variable
+                        # given on a $(MAKE) line arrived empty)
+                        my (undef, undef, $sub_vars, @goals) = parse_make_command("smak $subtarget");
+                        for my $var (keys %{$sub_vars || {}}) {
+                            set_cmd_var($var, $sub_vars->{$var});
+                        }
+                        set_cmd_goals(@goals);
                         if ($call->{type} eq 'C') {
                             my $subdir = $call->{dir};
                             my $abs_subdir = $subdir =~ m{^/} ? $subdir : "$saved_dir/$subdir";
@@ -1481,13 +1531,13 @@ sub execute_command_sequential {
                             # ran). Relay them like a sub-smak would.
                             undef $job_server_socket;
                             if ($ENV{SMAK_JOB_SERVER}) {
-                                my @goals = grep { !/=/ } split ' ', $subtarget;
                                 my $rc = relay_to_job_server(@goals);
                                 exit($rc) if defined $rc;
                             }
                             $jobs = 0;
                         }
-                        build_target($subtarget);
+                        @goals = (get_first_target($makefile)) unless @goals;
+                        build_target($_) for grep { defined } @goals;
                         exit(0);
                     }
 
@@ -1929,6 +1979,11 @@ sub relay_to_job_server {
                 } @_;
             };
             @deps = $flatten->(@deps);
+            # A missing prerequisite with no rule body (`FORCE:`) is not sent:
+            # no job would make it. As in make, it makes this target's recipe
+            # run every time; what depends on the target is then judged by
+            # its time (bugs.md: FORCE dropped in a sub-make under -j).
+            my $forced = grep { !-e $_ && is_empty_explicit_target($_) } @deps;
             @deps = grep { -e $_ || !is_empty_explicit_target($_) } @deps;
             my $silent_target = is_silent_target($target);  # .SILENT: here
             my $phony_target = is_declared_phony($target);
@@ -1978,6 +2033,7 @@ sub relay_to_job_server {
             # and a touched source was never recompiled)
             print $sock "PHONY\n" if $phony_target;
             print $sock "INTERMEDIATE\n" if $intermediate;
+            print $sock "ALWAYS\n" if $forced && !$phony_target;
             print $sock "COMMAND_LINES " . scalar(@cmd_lines) . "\n";
             for my $cmd_line (@cmd_lines) {
                 print $sock "$cmd_line\n";
@@ -2557,13 +2613,13 @@ sub expand_vars {
             } elsif ($func eq 'abspath') {
                 # $(abspath names...)
                 if (@args >= 1) {
-                    use Cwd 'abs_path';
-                    my @paths = split ' ', $args[0];
+                    # On the text, as GNU make does: no file system look-up,
+                    # no symbolic links resolved (that is realpath's job).
+                    my $base = (defined $MV{CURDIR} && $MV{CURDIR} =~ m{^/}) ? $MV{CURDIR} : getcwd();
                     my @resolved;
-                    for my $path (@paths) {
+                    for my $path (split ' ', $args[0]) {
                         next if $path eq '';
-                        my $resolved = abs_path($path) // $path;  # Fall back to original if doesn't exist
-                        push @resolved, $resolved;
+                        push @resolved, text_abspath($path, $base);
                     }
                     $replacement = join(' ', @resolved);
                 }
@@ -7620,7 +7676,9 @@ sub build_target {
             # This allows smak to handle recursive $(MAKE) invocations
             # Use word boundary to avoid matching inside cmake, automake, etc.
             my $normalized_cmd = $clean_cmd;
-            $normalized_cmd =~ s/\bmake\b/smak/g;
+            # Only the command word (at the start, or after && or ;): a value
+            # such as P=/p/review-make-x on the line is passed as it is
+            $normalized_cmd =~ s{(^|&&\s*|;\s*)((?:[\w/.-]*/)?)make(?=\s|$)}{$1$2smak}g;
 
             # Normalize "cd DIR && make/smak TARGET" to "make/smak -C DIR TARGET" for built-in handling
             if ($normalized_cmd =~ /cd\s+(\S+)\s+&&\s+(.*?(?:make|smak).*)$/) {
@@ -18400,9 +18458,10 @@ sub run_job_master {
                     # Read command lines (may follow SIBLINGS or DEPS if no SIBLINGS)
                     my $cmd_header = defined $sib_header && $sib_header =~ /^SIBLINGS/ ? <$socket> : $sib_header;
                     chomp $cmd_header if defined $cmd_header;
-                    my ($child_phony, $child_intermediate) = (0, 0);
-                    while (defined $cmd_header && $cmd_header =~ /^(PHONY|INTERMEDIATE)$/) {
+                    my ($child_phony, $child_intermediate, $child_always) = (0, 0, 0);
+                    while (defined $cmd_header && $cmd_header =~ /^(PHONY|INTERMEDIATE|ALWAYS)$/) {
                         $child_phony = 1 if $1 eq 'PHONY';
+                        $child_always = 1 if $1 eq 'ALWAYS';
                         $child_intermediate = 1 if $1 eq 'INTERMEDIATE';
                         $cmd_header = <$socket>;
                         chomp $cmd_header if defined $cmd_header;
@@ -18502,6 +18561,7 @@ sub run_job_master {
                             layer => 0,
                             from_child => 1,
                             phony => $child_phony,
+                            always => $child_always,
                             env => child_job_env($socket),
                         };
                         $relayed_phony{$target} = 1 if $child_phony;
@@ -18639,7 +18699,8 @@ sub run_job_master {
                         # trigger sub-builds.  Skipping them loses the entire sub-build.
                         # .PHONY targets (zstd: `libzstd.a: ; +$(MAKE) $@ BUILD_DIR=..`)
                         # always run, even when a file of that name exists.
-                        if ($job->{phony} || is_recursive_make($job->{command})
+                        # ALWAYS: it has a missing `FORCE:` prerequisite
+                        if ($job->{phony} || $job->{always} || is_recursive_make($job->{command})
                             || runs_sub_make($job->{command})) {
                             $needs_build{$job->{target}} = 1;
                             next;

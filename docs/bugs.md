@@ -9,9 +9,34 @@ hypothesis. Tick off (replace `- [ ]` with `- [x]`) when fixed.
      (its top Makefile now runs $(MAKE) -C xpra-view), and reproduced on
      clevo-lx with the installed smak (main 7ed4a52 code) against GNU make. -->
 
-### A recipe line that starts with `$(MAKE)` and goes on in the shell is not run, and counts as a success
+### Under -j a failed job of a sub-make started by the shell stops the build, although the shell goes on
 
-- [ ] **Symptom:** a line such as `$(MAKE) -C sub fail || exit 1`, or
+- [ ] **Symptom (2026-12-01, seen while fixing the entries below):** under
+  `smak -jN`, a recipe line that runs a sub-make through the shell and
+  carries on after its failure (`$(MAKE) -C sub fail; echo $$?`, or
+  `if ...; then $(MAKE) -C sub fail; fi; echo after`) runs the rest of the
+  line, but the build still ends with "Job failed" and status 1. GNU make
+  (with or without -j) and sequential smak finish with status 0.
+  `$(MAKE) -C sub fail || true` is the same. `-$(MAKE) -C sub fail` is
+  worse: the recipe's next line does not run and the status is 10 (the same
+  before these fixes; make: next line runs, status 0).
+- **Cause (a reading of the code):** the sub-make relays its jobs to the
+  job master, whose failure handling stops the whole build when one fails
+  (`$stop_requested`); it does not know that the shell that started the
+  sub-make will go on.
+- **Fix idea:** a relayed sub-make's failure should go back to its relay
+  (CHILD_COMPLETE with the status) and stop only that sub-make's jobs; the
+  job running the shell line then decides, as the shell does.
+
+### A recipe line that starts with `$(MAKE)` and goes on in the shell is not run, and counts as a success — FIXED 2026-12-01
+
+- [x] **FIXED (2026-12-01):** `has_shell_syntax` (shell operators, braces,
+  redirections or backquotes outside quotes and make variable references)
+  keeps such a line from `is_recursive_make` and from
+  `execute_command_sequential`'s in-process sub-make (which took
+  `fail || { ...; }` for the goal), so the shell runs it, as with make.
+  Test: `test/test_submake_shell_line.sh`.
+- **Symptom:** a line such as `$(MAKE) -C sub fail || exit 1`, or
   `@$(MAKE) -C sub fail || { echo failed; exit 1; }`: sequential smak echoes
   it (when it has no `@`) and goes on to the next line without running the
   sub-make at all, and the build ends with status 0. GNU make runs the
@@ -43,9 +68,16 @@ hypothesis. Tick off (replace `- [ ]` with `- [x]`) when fixed.
   make: `is_recursive_make` should refuse it, so that it goes to the shell
   as with make.
 
-### Under -j the next recipe line runs after a line that ran `$(MAKE)` failed
+### Under -j the next recipe line runs after a line that ran `$(MAKE)` failed — FIXED 2026-12-01
 
-- [ ] **Symptom:** with `smak -jN`, when a recipe line that runs `$(MAKE)`
+- [x] **FIXED (2026-12-01):** `is_builtin_command` took `true && $(MAKE) -C sub
+  fail` for a builtin (its first word is `true`), so the recipe was not sent
+  to the job master whole: that line was submitted alone and the next one
+  (`@echo NEXT`, a builtin) ran in the parent at once. A line with shell
+  syntax is not a builtin any more (`execute_builtin` refused it anyway).
+  The `if ...; then $(MAKE) ...; fi` form seen in xpra-tools is in the test
+  too (it passed before and after). Test: `test/test_submake_shell_line.sh`.
+- **Symptom:** with `smak -jN`, when a recipe line that runs `$(MAKE)`
   fails, the failure is reported ("Job failed: all (exit 1)") but the
   recipe's next line still runs; the build ends with status 1. GNU make
   (with or without -j) and sequential smak stop at the failed line. The
@@ -77,9 +109,15 @@ hypothesis. Tick off (replace `- [ ]` with `- [x]`) when fixed.
   $(MAKE) -C sub fail || { echo failed >&2; exit 1; }; fi` also stopped
   under `smak -j4`.
 
-### A line that starts with `$(MAKE)`: "make" becomes "smak" in its arguments; under -j a variable given there arrives empty
+### A line that starts with `$(MAKE)`: "make" becomes "smak" in its arguments; under -j a variable given there arrives empty — FIXED 2026-12-01
 
-- [ ] **Symptom:** on a recipe line that starts with `$(MAKE)`, sequential
+- [x] **FIXED (2026-12-01):** only the command word is rewritten (at the start
+  of the line or after `&&`/`;`). Under -j the line went to
+  `execute_command_sequential`, whose forked child took `show P=abc` all as
+  goals; it now splits it with `parse_make_command` and sets the variables
+  before parsing the sub-makefile (with no goal left it builds the default
+  goal). Test: `test/test_submake_shell_line.sh`.
+- **Symptom:** on a recipe line that starts with `$(MAKE)`, sequential
   smak rewrites the word `make` everywhere on the line, in the arguments
   too: a value `/p/review-make-x/q` reaches the sub-make as
   `/p/review-smak-x/q`. Under `smak -j2` a variable given on that line
@@ -105,9 +143,12 @@ hypothesis. Tick off (replace `- [ ]` with `- [x]`) when fixed.
 - **Fix idea:** rewrite only the command word at the start of the line (the
   expansion of `$(MAKE)`).
 
-### `$(abspath)` of a path whose directory does not exist is left relative, and not normalised
+### `$(abspath)` of a path whose directory does not exist is left relative, and not normalised — FIXED 2026-12-01
 
-- [ ] **Symptom:** `$(abspath nothere/b)` is `nothere/b`, and
+- [x] **FIXED (2026-12-01):** `text_abspath` does it on the text against
+  `$(CURDIR)`, as make does; symbolic links are not resolved. Test:
+  `test/test_abspath_force_submake.sh`.
+- **Symptom:** `$(abspath nothere/b)` is `nothere/b`, and
   `$(abspath ./x/../y)` is `./x/../y`, when `nothere` and `x` do not exist;
   GNU make gives `$(CURDIR)/nothere/b` and `$(CURDIR)/y`. `$(abspath .)` is
   right. So `$(abspath $(DESTDIR))` for a staging directory not made yet
@@ -120,9 +161,15 @@ hypothesis. Tick off (replace `- [ ]` with `- [x]`) when fixed.
   relative path, then take out `.` and `..` components and repeated
   slashes, without asking the file system.
 
-### `FORCE:` with no recipe is dropped in a sub-make under -j: a write-if-changed header is never remade
+### `FORCE:` with no recipe is dropped in a sub-make under -j: a write-if-changed header is never remade — FIXED 2026-12-01
 
-- [ ] **Symptom (clevo-lx, 2026-11-27):** TightVNC's `hw/vnc/Makefile` has
+- [x] **FIXED (2026-12-01):** the relay sends a new `ALWAYS` flag for a target
+  with a missing recipe-less prerequisite; the job master always runs it
+  (as for PHONY), and its dependents are rebuilt only when it changed (they
+  are rechecked by time after it ran: `recheck_after_deps`). The `@:`
+  workaround in TightVNC and xpra-view is no longer needed but does no harm.
+  Test: `test/test_abspath_force_submake.sh`.
+- **Symptom (clevo-lx, 2026-11-27):** TightVNC's `hw/vnc/Makefile` has
   `buildid.h: FORCE`, whose recipe writes the header only when its contents
   change (the release and the commit), and `FORCE:` with no recipe. GNU make
   (with or without -j) and sequential smak run that recipe on every build.

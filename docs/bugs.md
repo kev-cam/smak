@@ -5,6 +5,41 @@ hypothesis. Tick off (replace `- [ ]` with `- [x]`) when fixed.
 
 ## Open
 
+### Elmer FEM 26.2: interpreter configure gaps (now fall back to cmake)
+
+Found configuring Elmer FEM release-26.2 (github ElmerCSC/elmerfem) on P620A WSL,
+Ubuntu 26.04, 2026-12-07, with `-DWITH_MPI=FALSE -DWITH_OpenMP=TRUE
+-DWITH_ELMERGUI=FALSE -DWITH_ElmerIce=FALSE -DBLA_VENDOR=OpenBLAS`. Before the
+fixes in the commit that added this entry, `cmake` (= smak-cmake.pl) exited 0
+with 7 CTest targets and `make`/`make install` exited 0 too, so nothing was built
+and nothing said so. The interpreter now reaches the end (345 targets, 888 tests;
+real cmake: 863 tests), counts 3 configure errors, and the wrapper falls back to
+real cmake, which configures it. What is left for the interpreter itself:
+
+- [ ] **Fortran compiler not set up:** `project(Elmer Fortran C CXX)` leaves
+  `CMAKE_Fortran_COMPILER` empty (Elmer's summary prints a blank "Fortran
+  compiler:"), though `/usr/bin/gfortran` exists and cmake caches it. Elmer then
+  stops with `message(FATAL_ERROR "Fortran compiler does not seem to support the
+  PROCEDURE statement.")` (`cmake/Modules/testProcedurePointer.cmake`).
+- [ ] **`try_compile` unknown** (4 uses: `cmake/Modules/testContiguous.cmake:22`,
+  `testExecutecommand.cmake:11`, `testProcedurePointer.cmake:63`,
+  `elmergrid/src/metis-5.1.0/GKlib/GKlibSystem.cmake:114`). The Fortran feature
+  checks and "thread-local storage - not found" come from these. There is an
+  internal `_try_compile` (used by `check_type_size`); the builtin could use it.
+- [ ] **`get_directory_property` unknown** (`fem/src/CMakeLists.txt:94`).
+- [ ] **`find_package(BLAS)` / `find_package(LAPACK)` REQUIRED not found** with
+  `BLA_VENDOR=OpenBLAS` and libopenblas-dev installed; cmake's FindBLAS finds it.
+- [ ] **`configure_file: cannot read /Modules/DartConfiguration.tcl.in`**:
+  `CMAKE_ROOT` is empty when `include(CTest)` reaches CTestTargets.cmake.
+- [ ] **find_package module mode does not set `CMAKE_CURRENT_LIST_DIR`/`_FILE`**
+  for the Find module (config mode does), so a module that includes a sibling
+  through `${CMAKE_CURRENT_LIST_DIR}` resolves it against the caller.
+- [ ] **Test count:** 888 tests against cmake's 863 with the same options; compare
+  the lists once the above are fixed (the gaps above change which tests exist).
+- **Repro:** `git clone --depth 1 -b release-26.2 https://github.com/ElmerCSC/elmerfem`,
+  then `perl smak.pl -cmake-interp-only -S elmerfem -B build <options above>`;
+  add `SMAK_CMAKE_DEBUG=1` for the unknown commands with their locations.
+
 <!-- The next four were found on 2026-12-01 by a review of xpra-tools b90ade4
      (its top Makefile now runs $(MAKE) -C xpra-view), and reproduced on
      clevo-lx with the installed smak (main 7ed4a52 code) against GNU make. -->

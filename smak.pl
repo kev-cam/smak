@@ -85,6 +85,7 @@ if (@ARGV && ($ARGV[0] eq '-cmake'
     }
 
     my ($interp_ok, $state, $ntargets, $ntests, @unknowns);
+    my $nerrors = 0;
     $interp_ok = eval {
         my $source_abs = File::Spec->rel2abs($source_dir);
         my $build_abs  = File::Spec->rel2abs($build_dir);
@@ -95,6 +96,7 @@ if (@ARGV && ($ARGV[0] eq '-cmake'
         @unknowns = $state->{unknown_commands} ? @{$state->{unknown_commands}} : ();
         $ntargets = scalar keys %{ $state->{targets} // {} };
         $ntests   = scalar keys %{ $state->{tests}   // {} };
+        $nerrors  = $state->{config_errors} // 0;
         1;
     };
     if (!$interp_ok) {
@@ -109,6 +111,7 @@ if (@ARGV && ($ARGV[0] eq '-cmake'
         }
         print STDERR "SmakCMakeInterp: targets: $ntargets\n";
         print STDERR "SmakCMakeInterp: tests: $ntests\n" if $ntests;
+        print STDERR "SmakCMakeInterp: configure errors: $nerrors\n" if $nerrors;
         if ($ntargets && $ENV{SMAK_CMAKE_DEBUG}) {
             print STDERR "  $_\n" for sort keys %{$state->{targets}};
         }
@@ -128,12 +131,14 @@ if (@ARGV && ($ARGV[0] eq '-cmake'
         }
     }
 
+    # A configure error (FATAL_ERROR/SEND_ERROR, REQUIRED package not found)
+    # fails the configure as in cmake; the artifacts are kept for debugging.
     if ($interp_only) {
-        exit(($interp_ok && ($ntargets == 0 || $gen_ok)) ? 0 : 1);
+        exit(($interp_ok && !$nerrors && ($ntargets == 0 || $gen_ok)) ? 0 : 1);
     }
 
     # Success path: no real cmake needed.
-    if ($interp_ok && $gen_ok) {
+    if ($interp_ok && $gen_ok && !$nerrors) {
         exit 0;
     }
 

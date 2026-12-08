@@ -1359,6 +1359,20 @@ if ($cli) {
 }
 
 # If not in debug mode, build targets
+# A goal, with make's message when building it started no command:
+# "'X' is up to date." for a target with a recipe, "Nothing to be done for
+# 'X'." for one without (or a phony one). -s silences both.
+sub build_goal {
+    my ($goal) = @_;
+    my $before = $Smak::commands_started;
+    build_target($goal);
+    return if $silent || $Smak::silent_mode || $dry_run;
+    return if $Smak::commands_started != $before;
+    my $msg = ($Smak::target_has_cmds{$goal} && !Smak::is_declared_phony($goal))
+        ? "smak: '$goal' is up to date.\n" : "smak: Nothing to be done for '$goal'.\n";
+    print $msg;
+}
+
 if (!$debug) {
     my $build_failed = 0;
     my $build_error = '';
@@ -1369,7 +1383,7 @@ if (!$debug) {
         if (!@targets) {
             my $default_target = get_default_target();
             if (defined $default_target) {
-                build_target($default_target);
+                build_goal($default_target);
             } else {
                 die "smak: *** No targets.  Stop.\n";
             }
@@ -1381,7 +1395,7 @@ if (!$debug) {
                     unless Smak::goal_has_rule($target);
             }
             foreach my $target (@targets) {
-                build_target($target);
+                build_goal($target);
             }
         }
     };

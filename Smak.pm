@@ -293,6 +293,11 @@ our %ignored_files;
 # Key: "$makefile\t$target" (expanded target name)
 # Value: arrayref of { var => 'VAR', op => '+=', value => 'transformed_value' }
 our %target_specific_vars;
+# For make's "Nothing to be done for 'X'." / "'X' is up to date.": recipe
+# command lines started so far, and whether build_target found a recipe
+# (even an empty one, `all: ;`) for a target.
+our $commands_started = 0;
+our %target_has_cmds;
 our %static_stem;   # "$makefile\t$target" => stem of its static pattern rule ($*)
 
 # Automatic variable context for recipe expansion.
@@ -6866,6 +6871,26 @@ sub prereq_can_be_built {
     return 0;
 }
 
+# Whether building $t would start a command (for the job-master path, which
+# runs the prerequisites elsewhere): a non-empty recipe of a missing, stale
+# or phony target here or below. A target with no explicit rule that is
+# missing may be made by an implicit rule: counted as running.
+sub will_run_commands {
+    my ($t, $seen) = @_;
+    return 0 if $seen->{$t}++;
+    my $key = "$makefile\t$t";
+    my $phony = is_declared_phony($t);
+    if (!exists $fixed_rule{$key} && !exists $fixed_deps{$key}) {
+        return (!-e $t && !$phony) ? 1 : 0;
+    }
+    my $rule = $fixed_rule{$key} // '';
+    return 1 if $rule =~ /\S/ && ($phony || !-e $t || needs_rebuild($t));
+    for my $d (map { split ' ' } @{$fixed_deps{$key} || []}) {
+        return 1 if will_run_commands($d, $seen);
+    }
+    return 0;
+}
+
 sub build_target {
     my ($target, $visited, $depth) = @_;
     $visited ||= {};
@@ -7444,6 +7469,9 @@ sub build_target {
     }
     @deps = @active_deps;
 
+    # `all: ;` is stored as "\n", `all:` as ""
+    $target_has_cmds{$target} = (($rule // '') ne '') ? 1 : 0;
+
     # Debug: show dependencies and rule status
     if ($ENV{SMAK_DEBUG}) {
         if (@deps) {
@@ -7757,6 +7785,7 @@ sub build_target {
             }
             if ($needs_server) {
                 use Cwd 'getcwd';
+                $commands_started++;
                 submit_job($target, $expanded, getcwd());
                 $expanded = '';
             }
@@ -7772,6 +7801,7 @@ sub build_target {
             my $echoed_line = 0;  # a sub-make line is echoed before it runs
             warn "DEBUG[" . __LINE__ . "]:     Processing command line\n" if $ENV{SMAK_DEBUG};
             next unless $cmd_line =~ /\S/;  # Skip empty lines
+            $commands_started++;
 
             warn "DEBUG[" . __LINE__ . "]:     Command: $cmd_line\n" if $ENV{SMAK_DEBUG};
 
@@ -8162,6 +8192,10 @@ sub build_target {
         use Cwd 'getcwd';
         my $cwd = getcwd();
         warn "DEBUG: Submitting composite target '$target' to job-master\n" if $ENV{SMAK_DEBUG};
+        # The job-master remakes the prerequisites; whether it will run
+        # anything ("Nothing to be done" otherwise) is judged here
+        my %seen;
+        $commands_started++ if grep { will_run_commands($_, \%seen) } @deps;
         submit_job($target, "true", $cwd);
     }
 

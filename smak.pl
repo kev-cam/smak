@@ -381,9 +381,70 @@ sub gnu_make_compat_options {
     );
 }
 
+# GNU make's short options may be bundled and take their argument attached:
+# `-sf make.mk`, `-kj4`, `-fFILE`, `-Cdir`, `-j8` (GNU make's own test suite
+# runs `$MAKE -sf x.mk`). Getopt::Long's bundling mode would break smak's own
+# one-dash words (-cli, -norc, -Kd, -test ...), so such a bundle is split
+# here into separate options; a word that is one of smak's options is kept.
+sub split_gnu_short_options {
+    my @in = @_;
+    my %own = map { $_ => 1 } qw(Kd Kdebug Kh Khelp Ks Kscript Kreport help version
+        yes fail-fast cli verbose ssh cd local-workers norc scanner retries check
+        test no-builtins test-worker file makefile directory jobs silent quiet
+        keep-going stop);
+    my %own_arg = map { $_ => 1 } qw(Ks Kscript ssh cd local-workers scanner
+        retries test file makefile directory);
+    my %needs_arg = map { $_ => 1 } qw(C f I o W);       # -f FILE / -fFILE
+    my %opt_arg   = map { $_ => 1 } qw(j l O);           # -j / -j4
+    my $flags = 'bBdehikLnpqrRsStvw';
+    my @out;
+    while (@in) {
+        my $a = shift @in;
+        if ($a eq '--') { push @out, $a, @in; last; }
+        if ($a !~ /^-([^-].*)$/s) { push @out, $a; next; }
+        my $w = $1;
+        (my $name = $w) =~ s/=.*//s;
+        if ($own{$name}) {
+            push @out, $a;
+            push @out, shift @in if $own_arg{$name} && $w !~ /=/ && @in;
+            next;
+        }
+        # only a word made of GNU make short options is a bundle
+        my @parts;
+        my $i = 0;
+        my $ok = 1;
+        while ($i < length $w) {
+            my $c = substr($w, $i, 1);
+            if ($needs_arg{$c}) {
+                my $rest = substr($w, $i + 1);
+                push @parts, "-$c", ($rest ne '' ? $rest : (@in ? shift @in : ()));
+                $i = length $w;
+            } elsif ($opt_arg{$c}) {
+                my $rest = substr($w, $i + 1);
+                if ($c eq 'O') { push @parts, $rest ne '' ? "-O=$rest" : '-O'; $i = length $w; }
+                else {
+                    my ($n) = $rest =~ /^(\d*)/;
+                    push @parts, $n ne '' ? "-$c=$n" : "-$c";
+                    $i += 1 + length $n;
+                }
+            } elsif (index($flags, $c) >= 0) {
+                push @parts, "-$c";
+                $i++;
+            } else {
+                $ok = 0;
+                last;
+            }
+        }
+        push @out, $ok ? @parts : $a;
+    }
+    return @out;
+}
+
+@ARGV = split_gnu_short_options(@ARGV);
+
 if (defined $ENV{USR_SMAK_OPT} && !$is_recursive) {
     # Split the environment variable into arguments
-    my @env_args = split(/\s+/, $ENV{USR_SMAK_OPT});
+    my @env_args = split_gnu_short_options(split(/\s+/, $ENV{USR_SMAK_OPT}));
     # Save original @ARGV
     my @saved_argv = @ARGV;
     # Process environment options
@@ -393,7 +454,7 @@ if (defined $ENV{USR_SMAK_OPT} && !$is_recursive) {
         'C|directory=s' => \$directory,
         'Kd|Kdebug' => \$debug,
         'h|help|Kh|Khelp' => \$help,
-        'version' => \$version,
+        'v|version' => \$version,
         'Ks|Kscript=s' => \$script_file,
         'Kreport' => \$report,
         'n|just-print|dry-run|recon' => \$dry_run,
@@ -403,7 +464,7 @@ if (defined $ENV{USR_SMAK_OPT} && !$is_recursive) {
         'k|keep-going' => \$keep_going,
         'fail-fast:i' => sub { $fail_fast = ($_[1] && $_[1] > 0) ? $_[1] : 1; },
         'cli' => \$cli,
-        'v|verbose' => \$verbose,
+        'verbose' => \$verbose,
         'ssh=s' => \$ssh_host,
         'cd=s' => \$remote_cd,
         'local-workers=i' => \$local_workers,
@@ -425,7 +486,7 @@ GetOptions(
     'C|directory=s' => \$directory,
     'Kd|Kdebug' => \$debug,
     'h|help|Kh|Khelp' => \$help,
-    'version' => \$version,
+    'v|version' => \$version,
     'Ks|Kscript=s' => \$script_file,
     'Kreport' => \$report,
     'n|just-print|dry-run|recon' => \$dry_run,
@@ -435,7 +496,7 @@ GetOptions(
     'k|keep-going' => \$keep_going,
     'fail-fast:i' => sub { $fail_fast = ($_[1] && $_[1] > 0) ? $_[1] : 1; },
     'cli' => \$cli,
-    'v|verbose' => \$verbose,
+    'verbose' => \$verbose,
     'ssh=s' => \$ssh_host,
     'cd=s' => \$remote_cd,
     'local-workers=i' => \$local_workers,
@@ -565,7 +626,24 @@ if ($directory) {
 }
 
 # GNU make looks for GNUmakefile, makefile and Makefile, in that order.
+my $makefile_given = defined $makefile;
 $makefile //= (grep { -f $_ } qw(GNUmakefile makefile Makefile))[0] // 'Makefile';
+# No makefile, as GNU make says it: a named one that is missing is an error;
+# with none found, goals given on the command line may still be made by the
+# built-in rules (an empty makefile), and without goals there is nothing to do.
+if (!-e $makefile && !-e 'CMakeCache.txt' && !$cli && $test eq '' && $check eq ''
+    && !defined $scanner_paths && !$ssh_host) {   # -scanner, -ssh: no local makefile needed
+    if ($makefile_given) {
+        print STDERR "smak: $makefile: No such file or directory\n",
+                     "smak: *** No rule to make target '$makefile'.  Stop.\n";
+        exit 2;
+    }
+    unless (@targets) {
+        print STDERR "smak: *** No targets specified and no makefile found.  Stop.\n";
+        exit 2;
+    }
+    $makefile = '/dev/null';
+}
 
 # Handle -ssh=fuse option to auto-detect FUSE remote server
 if ($ssh_host eq 'fuse') {
@@ -1293,7 +1371,7 @@ if (!$debug) {
             if (defined $default_target) {
                 build_target($default_target);
             } else {
-                die "smak: *** No targets. Stop.\n";
+                die "smak: *** No targets.  Stop.\n";
             }
         } else {
             # Build specified targets.  Refuse up front what make would refuse:
@@ -1466,12 +1544,13 @@ if (!$debug) {
     } else {
         # Not in report mode - re-throw the build error if it failed
         if ($build_failed) {
-            die $build_error;
+            print STDERR $build_error;
+            exit 2;   # GNU make's status for a failed build
         }
     }
 
-    # Exit with job server exit code if any jobs failed
-    exit $job_server_exit_code;
+    # GNU make exits 2 when a recipe failed, whatever the command's status
+    exit($job_server_exit_code ? 2 : 0);
 }
 
 sub prompt_commit_bug_report {

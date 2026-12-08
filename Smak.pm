@@ -1671,7 +1671,8 @@ sub execute_command_sequential {
 
     if ($exit_code != 0 && !$ignore_errors) {
         my $err_msg = "smak: *** [$target] Error $exit_code\n";
-        tee_print($err_msg);
+        # stderr only, once: the die below is printed by smak.pl
+        print $log_fh $err_msg if $report_mode && $log_fh;
         chdir($old_dir) if $old_dir;
         die $err_msg;
     }

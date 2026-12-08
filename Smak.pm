@@ -124,6 +124,7 @@ our %fixed_deps;
 our %mentioned_files;      # names mentioned in the makefile (is_mentioned)
 our $mentioned_built = 0;
 our @intermediates_made;   # [path, name] intermediate files made (seq mode)
+our $include_key_makefile;  # rule-key makefile while included files are read (parse_included_makefile)
 our %fixed_order_only;  # Order-only prerequisites (after |) - don't affect rebuild timestamp checking
 our %pattern_rule;
 our %pattern_deps;
@@ -285,7 +286,7 @@ our %static_stem;   # "$makefile\t$target" => stem of its static pattern rule ($
 # Automatic variable context for recipe expansion.
 # Set via local() before calling expand_vars so that functions like
 # $(notdir $@) see the actual target path during variable expansion.
-# Keys: '@' ($@), '<' ($<), '^' ($^), '*' ($*)
+# Keys: '@' ($@), '<' ($<), '^' ($^), '+' ($+), '|' ($|), '?' ($?), '*' ($*)
 our %auto_vars;
 
 # Directories to ignore for dependency checking (from SMAK_IGNORE_DIRS env var)
@@ -3224,6 +3225,16 @@ sub handle_vpath_line {
 # The prerequisites of the rule with the recipe come first (make: $< is its
 # first prerequisite): move them, appended last, to the front.
 our %static_prereqs;
+# VPATH: searched for every file after the vpath directives. Kept under its
+# own key, recomputed from the whole expanded value after each assignment, in
+# the makefile or in an included one (iverilog: `VPATH = $(srcdir)
+# $(srcdir)/libmisc` with srcdir=. must give ./libmisc/x.cc, as make spells it)
+sub update_vpath_var {
+    my @dirs = grep { $_ ne '' } split /[\s:]+/, expand_dep_text($MV{VPATH} // '');
+    if (@dirs) { $vpath{"\tVPATH"} = \@dirs } else { delete $vpath{"\tVPATH"} }
+    warn "DEBUG: VPATH set to " . join(", ", @dirs) . " (vpath % pattern)\n" if $ENV{SMAK_DEBUG};
+}
+
 sub front_recipe_prereqs {
     my ($key, @mine) = @_;
     my $all = $fixed_deps{$key};
@@ -3238,7 +3249,10 @@ sub front_recipe_prereqs {
 }
 
 sub static_pattern_lines {
-    my ($targets_str, $deps_str, $inline_recipe) = @_;
+    # $key_mk: the makefile rules are keyed by (the top one, also while an
+    # included file is read)
+    my ($targets_str, $deps_str, $inline_recipe, $key_mk) = @_;
+    $key_mk //= $makefile;
     my $c = toplevel_index($deps_str, ':');
     return () unless defined $c;
     return () if substr($deps_str, $c + 1, 1) eq '=';      # `t: VAR := x`
@@ -3252,13 +3266,13 @@ sub static_pattern_lines {
     for my $t (@targets) {
         next unless $t =~ /^\Q$pre\E(.*)\Q$post\E$/s;
         my $stem = $1;
-        $static_stem{"$makefile\t$t"} = $stem;
+        $static_stem{"$key_mk\t$t"} = $stem;
         my @words = map { my $w = $_; $w =~ s/%/$stem/ unless $w eq '|'; $w } split ' ', $prereqs;
         # already expanded: keep a literal $ literal when the line is re-read
         push @lines, join(' ', $t . ':', @words) =~ s/\$/\$\$/gr;
         my @normal = @words;
         splice(@normal, $_) for grep { $normal[$_] eq '|' } reverse 0 .. $#normal;
-        $static_prereqs{"$makefile\t$t"} = \@normal;   # its recipe's (front_recipe_prereqs)
+        $static_prereqs{"$key_mk\t$t"} = \@normal;   # its recipe's (front_recipe_prereqs)
     }
     push @lines, join(' ', @targets) . ':' . (defined $inline_recipe ? " ; $inline_recipe" : '');
     return @lines;
@@ -3923,21 +3937,16 @@ sub parse_makefile {
                 $MV{$var} = $value;
             }
 
-            # VPATH: searched for every file after the vpath directives. Kept
-            # under its own key, recomputed from the whole expanded value
-            # (iverilog: `VPATH = $(srcdir) $(srcdir)/libmisc` with srcdir=.
-            # must give ./libmisc/x.cc, as make spells it)
-            if ($var eq 'VPATH') {
-                my @dirs = grep { $_ ne '' } split /[\s:]+/, expand_dep_text($MV{VPATH} // '');
-                if (@dirs) { $vpath{"\tVPATH"} = \@dirs } else { delete $vpath{"\tVPATH"} }
-                warn "DEBUG: VPATH set to " . join(", ", @dirs) . " (vpath % pattern)\n" if $ENV{SMAK_DEBUG};
-            }
+            update_vpath_var() if $var eq 'VPATH';
 
             next;
         }
 
         # Rule definition (target: dependencies)
-        # Must not start with whitespace (tabs are recipe lines, spaces might be command output)
+        # Only a tab in a rule context starts a recipe line: make reads a
+        # line indented with spaces as an ordinary one (verilated.mk's
+        # `  $(VM_PREFIX)__ALL.cpp: ...` inside ifneq)
+        $line =~ s/^ [ \t]*// unless $is_recipe_line;
         # Note: We can't use a simple regex split on ':' because Make allows colons
         # inside variable references for substitution syntax: $(var:pattern=replacement)
         # So we need to find the rule-separator colon that's NOT inside parentheses
@@ -4322,8 +4331,13 @@ sub parse_included_makefile {
         return;
     };
 
-    # Temporarily update $makefile for proper key generation
+    # Temporarily update $makefile (relative includes, MAKEFILE_LIST).
+    # Rules are keyed by the makefile the parse started from, also for a
+    # file included by an included file (test_regress/Makefile_obj ->
+    # Vtop.mk -> verilated.mk): $makefile is the parent include's path there.
     my $saved_makefile = $makefile;
+    my $key_makefile = $include_key_makefile // $makefile;
+    local $include_key_makefile = $key_makefile;
     $makefile = $include_path;
 
     my @current_targets;  # Array to handle multiple targets
@@ -4337,7 +4351,7 @@ sub parse_included_makefile {
         for my $suffix_target (@current_suffix_targets) {
             if ($suffix_target =~ /^(\.[^.]+)(\.[^.]+)$/) {
                 my ($source_suffix, $target_suffix) = ($1, $2);
-                my $suffix_key = "$saved_makefile\t$source_suffix\t$target_suffix";
+                my $suffix_key = "$key_makefile\t$source_suffix\t$target_suffix";
                 $suffix_rule{$suffix_key} = $current_rule;
                 warn "DEBUG: Saved suffix rule $suffix_target (from include): " . substr($current_rule, 0, 50) . "...\n" if $ENV{SMAK_DEBUG};
             }
@@ -4349,12 +4363,12 @@ sub parse_included_makefile {
         my @pattern_targets = grep { classify_target($_) eq 'pattern' } @current_targets;
         if (@pattern_targets > 1) {
             my $prereqs_key = join(',', @current_deps);
-            my $group_key = "$saved_makefile\t$prereqs_key\t$current_rule";
+            my $group_key = "$key_makefile\t$prereqs_key\t$current_rule";
 
             $multi_output_groups{$group_key} = [@pattern_targets];
 
             for my $target (@pattern_targets) {
-                my $target_key = "$saved_makefile\t$target";
+                my $target_key = "$key_makefile\t$target";
                 $multi_output_siblings{$target_key} = [@pattern_targets];
             }
 
@@ -4363,7 +4377,7 @@ sub parse_included_makefile {
 
         # Save rule for all targets in the current rule
         for my $target (@current_targets) {
-            my $key = "$saved_makefile\t$target";  # Use original makefile for keys
+            my $key = "$key_makefile\t$target";  # Use original makefile for keys
             my $type = classify_target($target);
 
             if ($type eq 'fixed') {
@@ -4623,7 +4637,9 @@ sub parse_included_makefile {
         # (CMake idiom: $(VERBOSE)MAKESILENT = -s → MAKESILENT = -s)
         if ($line =~ /^([ ]*)\$\((\w+)\)(.*)$/) {
             my ($ws, $prefix_var, $rest) = ($1, $2, $3);
-            my $prefix_val = $MV{$prefix_var} // '';
+            # command-line variables first, as in parse_makefile (Verilator's
+            # Makefile_obj: `include $(VM_PREFIX).mk` with VM_PREFIX=... given)
+            my $prefix_val = $cmd_vars{$prefix_var} // $MV{$prefix_var} // '';
             $line = $ws . format_output($prefix_val) . $rest;
         }
 
@@ -4669,11 +4685,16 @@ sub parse_included_makefile {
                 # = operator is simple/lazy assignment (no expansion)
                 $MV{$var} = $value;
             }
+            # verilated.mk sets VPATH (`VPATH += $(VERILATOR_ROOT)/include`)
+            update_vpath_var() if $var eq 'VPATH';
             next;
         }
 
         # Rule definition (included files might have rules too)
-        # Must not start with whitespace (tabs are recipe lines)
+        # Only a tab in a rule context starts a recipe line: make reads a
+        # line indented with spaces as an ordinary one (verilated.mk's
+        # `  $(VM_PREFIX)__ALL.cpp: ...` inside ifneq)
+        $line =~ s/^ [ \t]*// unless $is_recipe_line;
         # Note: We can't use a simple regex split on ':' because Make allows colons
         # inside variable references for substitution syntax: $(var:pattern=replacement)
         # So we need to find the rule-separator colon that's NOT inside parentheses
@@ -4758,7 +4779,7 @@ sub parse_included_makefile {
                 my ($tsv_var, $tsv_op, $tsv_value) = ($1, $2, $3);
                 my @targets = split /\s+/, $targets_str;
                 for my $target (grep { $_ ne '' } @targets) {
-                    my $tsv_key = "$saved_makefile\t$target";
+                    my $tsv_key = "$key_makefile\t$target";
                     push @{$target_specific_vars{$tsv_key}}, {
                         var   => $tsv_var,
                         op    => $tsv_op,
@@ -4796,7 +4817,7 @@ sub parse_included_makefile {
                 $skip_recipe_lines = 1;
                 next;
             }
-            if (my @static = static_pattern_lines($targets_str, $deps_str, $inline_recipe)) {
+            if (my @static = static_pattern_lines($targets_str, $deps_str, $inline_recipe, $key_makefile)) {
                 push @eval_lines, @static;
                 next;
             }
@@ -4841,7 +4862,7 @@ sub parse_included_makefile {
                     my $has_target = grep { $_ eq $target_suffix } @suffixes;
                     if (@suffixes && $has_source && $has_target) {
                         push @suffix_targets, $target;
-                        my $suffix_key = "$saved_makefile\t$source_suffix\t$target_suffix";
+                        my $suffix_key = "$key_makefile\t$source_suffix\t$target_suffix";
                         $suffix_deps{$suffix_key} = [@deps];
                         warn "DEBUG: Found suffix rule $target (in include) ($source_suffix -> $target_suffix)\n" if $ENV{SMAK_DEBUG};
                     } else {
@@ -4860,7 +4881,7 @@ sub parse_included_makefile {
 
             # Store dependencies for all non-suffix targets
             for my $target (@non_suffix_targets) {
-                my $key = "$saved_makefile\t$target";
+                my $key = "$key_makefile\t$target";
                 my $type = classify_target($target);
 
                 if ($type eq 'fixed') {
@@ -6273,6 +6294,11 @@ sub needs_rebuild {
             }
         }
     }
+    # A pattern rule with a recipe and no normal prerequisites supplies the
+    # recipe too (verilated.mk: `%.a: | %.verilator_deplist.tmp` for
+    # `Vtop__ALL.a: $(VK_OBJS)`); without it the archive was "never out of
+    # date", so a remade or missing object never got into it.
+    $has_rule ||= pattern_recipe_without_prereqs($target) unless $has_rule;
     if (!$has_rule && @deps) {
         # Has deps but no recipe — can't be out-of-date
         return 0;
@@ -6424,6 +6450,25 @@ sub is_intermediate_candidate {
 # A missing prerequisite that is an intermediate file does not make a target
 # with mtime $target_mtime out of date when its implicit rule's sources exist
 # and are no newer (and need nothing themselves).
+# True if a pattern rule matching $target has a recipe and a variant with no
+# normal prerequisites (order-only ones aside): it applies to any target.
+sub pattern_recipe_without_prereqs {
+    my ($target) = @_;
+    for my $m (find_matching_patterns($target)) {
+        my $pkey = $m->[0];
+        my $rules = $pattern_rule{$pkey};
+        my @rules = ref($rules) eq 'ARRAY' ? @$rules : ($rules // '');
+        my $deps = $pattern_deps{$pkey} || [];
+        my @variants = (@$deps && ref($deps->[0]) eq 'ARRAY') ? @$deps : ($deps);
+        for my $vi (0 .. $#rules) {
+            next unless ($rules[$vi] // '') =~ /\S/;
+            my $v = $variants[$vi] || [];
+            return 1 unless grep { $_ ne '' } @$v;
+        }
+    }
+    return 0;
+}
+
 sub missing_intermediate_ok {
     my ($dep, $target_mtime, $visited) = @_;
     return 0 unless is_intermediate_candidate($dep);
@@ -7584,6 +7629,7 @@ sub build_target {
             # $^ without duplicates, $+ with them (redis: `ar rcs $@ $+`)
             '^' => join(' ', do { my %s; grep { !$s{$_}++ } @deps }),
             '+' => join(' ', @deps),
+            '|' => join(' ', do { my %s; grep { !$s{$_}++ } @order_only_prereqs }),
             '?' => join(' ', newer_prereqs($target, \@deps, '.')),
             '*' => $stem // '',
         );
@@ -13060,10 +13106,11 @@ sub run_job_master {
     }
 
     sub expand_job_command {
-        my ($cmd, $target, $deps_ref, $dir) = @_;
+        my ($cmd, $target, $deps_ref, $dir, $oo_ref) = @_;
         return '' unless defined $cmd && $cmd =~ /\S/;
 
         my @deps = $deps_ref ? @$deps_ref : ();
+        my @oo = $oo_ref ? @$oo_ref : ();
         $dir //= '.';
 
         # Debug: Show what deps we're expanding with
@@ -13096,6 +13143,7 @@ sub run_job_master {
             '<' => $first_prereq,
             '^' => join(' ', do { my %s; grep { !$s{$_}++ } @deps }),
             '+' => join(' ', @deps),
+            '|' => join(' ', do { my %s; grep { !$s{$_}++ } @oo }),
             # Expanded when queued, before prerequisites are rebuilt: include
             # the ones still being built, not only those already newer.
             '?' => join(' ', newer_prereqs($target, \@deps, $dir, 1)),
@@ -14324,11 +14372,15 @@ sub run_job_master {
                                 }
                             }
 
-                            # If we queued missing intermediates, don't mark target as complete yet
+                            # A remade prerequisite makes the target out of date (make):
+                            # queue it below, after the intermediates. Marking it
+                            # "pending" and returning left nothing to build it, and
+                            # whatever needed it waited for ever (Verilator's
+                            # Vtop__ALL.a with its __ALL.o deleted: "Deadlock
+                            # detected ... nothing running").
                             if ($has_missing_intermediates) {
-                                $in_progress{$full_target} = "pending";
-                                restore_target_specific_vars($tsv_saved);
-                                return;
+                                $needs_build = 1;
+                                $stale_targets_cache{$full_target} = time();
                             }
                         } else {
                             # Optimized behavior: notify about missing intermediates but don't rebuild
@@ -14349,12 +14401,14 @@ sub run_job_master {
                         }
 
                         # Mark target as complete and done
-                        $completed_targets{$full_target} = 1;
-                        $in_progress{$full_target} = "done";
-                        warn "Target '$full_target' is up-to-date, skipping\n" if $ENV{SMAK_DEBUG};
-                        delete $stale_targets_cache{$full_target} if exists $stale_targets_cache{$full_target};
-                        restore_target_specific_vars($tsv_saved);
-                        return;
+                        unless ($needs_build) {
+                            $completed_targets{$full_target} = 1;
+                            $in_progress{$full_target} = "done";
+                            warn "Target '$full_target' is up-to-date, skipping\n" if $ENV{SMAK_DEBUG};
+                            delete $stale_targets_cache{$full_target} if exists $stale_targets_cache{$full_target};
+                            restore_target_specific_vars($tsv_saved);
+                            return;
+                        }
                     }
                 } else {
                     # Target doesn't exist - needs building
@@ -14385,7 +14439,7 @@ sub run_job_master {
 
             # Expand variables FIRST, then process command prefixes
             # (so $(AM_V_at)-rm becomes -rm which then gets processed)
-            my $expanded_rule = expand_job_command($rule, $target, \@deps, $dir);
+            my $expanded_rule = expand_job_command($rule, $target, \@deps, $dir, \@order_only_deps);
 
             # Preprocess automake suffix rules to expand $depbase BEFORE command splitting
             # This ensures shell variable $depbase is replaced with actual path so workers

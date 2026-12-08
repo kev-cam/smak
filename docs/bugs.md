@@ -5,6 +5,74 @@ hypothesis. Tick off (replace `- [ ]` with `- [x]`) when fixed.
 
 ## Open
 
+### Verilator model makefiles: indented rules, nested includes, VPATH in includes, prerequisite-less pattern recipes (-j deadlock), `$<`, `$|` — FIXED 2026-12-07
+
+- [x] **FIXED (2026-12-07):** a line indented with spaces is read as an
+  ordinary makefile line in both parsers (only a tab in a rule context
+  starts a recipe); a file included by an included file keys its rules by
+  the top makefile (`$include_key_makefile`); `static_pattern_lines` keys
+  its data the same way; a line led by `$(VAR)` in an included file sees
+  command-line variables; VPATH set in an included file takes effect
+  (`update_vpath_var`); a pattern rule with a recipe and no normal
+  prerequisites counts as the target's recipe in needs_rebuild
+  (`pattern_recipe_without_prereqs`); under -j a target whose missing
+  intermediate is queued is queued itself instead of left "pending"; `$|`
+  is set in both recipe contexts. Test: `test/test_verilated_mk.sh` (24
+  checks; the smak installed before, 20d4ff5, fails all 24). Verilator's
+  suite built by smak: see the end of this entry.
+- **Symptom:** `smak -C obj -f Vtop.mk -j 1` on a Verilator model:
+  `ar: Vtop__ALL.o: No such file`, then `ld: cannot find Vtop__ALL.a`, with
+  "AUTO-RETRYING ... likely parallel build race". Verilator's test driver
+  builds every model with `$(MAKE)`, so its whole suite failed under
+  `smak test`. Without -j the model linked, but compiled with smak's
+  built-in `%.o: %.cpp` instead of verilated.mk's rules (no `OPT_FAST`, no
+  ccache).
+- **Causes:**
+  1. verilated.mk indents its rules inside conditionals with two spaces
+     (`  $(VM_PREFIX)__ALL.cpp: ...`, `  $(VK_GLOBAL_OBJS): %.o: %.cpp`).
+     The rule test required a non-blank first character, so those lines
+     were dropped without a word. Under -j `%.o: %.cpp` was then skipped
+     for `__ALL.o` (no source, and none buildable), the object was "assumed
+     to exist", and the archive was made without it.
+  2. Once the rules were read: in an included file, `$(OBJS): X.mk` before
+     `$(OBJS): %.o: %.cpp` made `$<` `X.mk` (and `$*` empty).
+     `static_pattern_lines` stored the recipe's prerequisites and stem
+     under the included file's name, while rules are keyed by the top
+     makefile, so `front_recipe_prereqs` never saw them.
+  3. Verilator's test driver builds with `-f test_regress/Makefile_obj`,
+     which includes `$(VM_PREFIX).mk`, which includes verilated.mk. In
+     parse_included_makefile the rule keys come from `$saved_makefile`,
+     which for a nested include is the middle file's path, so every rule of
+     verilated.mk was stored where no lookup goes (`__ALL.cpp` again never
+     built, 139 of 171 suite runs failed).
+  4. Found while reducing it: in an included file a line led by `$(VAR)`
+     (`$(P): deps`) ignored a command-line `P=...` (the main parser looks
+     in `%cmd_vars` first): "No rule to make target".
+  5. Also found while reducing it (verilated.mk does not use it): `$|`,
+     the order-only prerequisites, was not an automatic variable at all;
+     it reached the shell as `$|`.
+  6. VPATH assigned in an included file was stored as a variable but never
+     registered as a search path (only parse_makefile did that), so a
+     model whose own .mk adds nothing to VPATH (`--lib-create`,
+     t_lib_prof_exec) compiled `verilated.cpp` from the current directory.
+  7. needs_rebuild: "prerequisites but no recipe: never out of date" did
+     not see a recipe from a pattern rule with no normal prerequisites
+     (`%.a: | %.verilator_deplist.tmp`): `prog: lib.a`, `lib.a: a.o` with
+     a changed a.c rebuilt nothing at all. Under -j, with the archive up to
+     date and its object deleted, the missing-intermediate path queued the
+     object, marked the archive "pending" and returned; nothing queued the
+     archive, and the binary waited for it: "Deadlock detected ... 3 jobs
+     queued, 20 workers ready, but nothing running" (t_ccache_report).
+- **Still open, found on the way:**
+  - `smak --version` prints `smak 1.0`. Verilator's driver looks for
+    `make X.Y` in it, gets "none", and t_flag_csplit* then crash in
+    `float('none')` (a bug in those tests: they mean to skip). With a
+    wrapper reporting "GNU Make 4.4 compatible" all six csplit runs pass.
+    Whether smak should say so is the owner's call.
+  - Target-specific `export` (`$(VK_OBJS): export CCACHE_LOGFILE=...`)
+    is still not implemented (see "Variable features not implemented"):
+    t_ccache_report's report says "All object files up to date".
+
 ### Elmer FEM 26.2: interpreter configure gaps (now fall back to cmake)
 
 Found configuring Elmer FEM release-26.2 (github ElmerCSC/elmerfem) on P620A WSL,

@@ -24,7 +24,7 @@ fail=0
 check() {  # name dir [args...]: smak output must equal make's
     local name=$1 dir=$2; shift 2
     local want got j
-    want=$(cd "$dir" && make -s --no-print-directory "$@" 2>&1 | grep -v '(ignored)')
+    want=$(cd "$dir" && make -s --no-print-directory "$@" 2>&1)
     for j in "" "-j2"; do
         got=$(cd "$dir" && $SMAK -s $j "$@" 2>&1)
         # Parallel targets may finish in any order; the seq run checks order.

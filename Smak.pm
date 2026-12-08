@@ -132,6 +132,11 @@ our %SmakUnknownFunc;
 
 # Separate hashes for different rule types
 our %fixed_rule;
+# "FILE:LINE" of each recipe line, for make's "[FILE:LINE: target] Error N"
+# and $(error) in a recipe: by fixed-rule key, and by recipe text for the
+# rest (pattern, suffix rules; the first rule with that text wins).
+our %rule_locs;
+our %recipe_locs_by_text;
 our %fixed_deps;
 our %mentioned_files;      # names mentioned in the makefile (is_mentioned)
 our $mentioned_built = 0;
@@ -297,6 +302,11 @@ our %target_specific_vars;
 # command lines started so far, and whether build_target found a recipe
 # (even an empty one, `all: ;`) for a target.
 our $commands_started = 0;
+# Where make text comes from, for make's "FILE:LINE: ..." messages: the
+# makefile being read and the first line of the logical line being handled
+# ($reader_line counts the physical lines read so far), or, while a recipe
+# is expanded or run, the recipe line's place ($recipe_loc, "FILE:LINE").
+our ($parse_file, $parse_line, $reader_line, $recipe_loc);
 our %target_has_cmds;
 our %static_stem;   # "$makefile\t$target" => stem of its static pattern rule ($*)
 
@@ -317,7 +327,7 @@ our %parsed_file_mtimes;  # Track [mtime, size] of all parsed makefiles for cach
 # Set when parsing ran $(info)/$(warning)/$(error): make prints those on
 # every run, so such a makefile is not cached (loading skips the parse).
 our $parse_side_effects = 0;
-our $CACHE_VERSION = 19;  # Increment to invalidate old caches (bumped: target-specific export/override/private)
+our $CACHE_VERSION = 20;  # Increment to invalidate old caches (bumped: recipe line locations)
 
 # Control variables
 our $timeout = 5;  # Timeout for print command evaluation in seconds
@@ -505,6 +515,7 @@ sub start_job_server {
         }
 
         warn "Spawned job-master with PID $job_server_pid\n" if $ENV{SMAK_DEBUG};
+        our $job_server_owner = $$;   # the process that must stop it (END below)
 
         # Wait for job-master to create port file
         my $port_dir = get_port_file_dir();
@@ -513,9 +524,17 @@ sub start_job_server {
         my $start = time();
         until (-f $port_file && port_file_token($port_file) eq $port_token) {
             # Keep waiting while it is alive (slow under load), up to a cap
-            if (time() - $start > $timeout
-                && (waitpid($job_server_pid, WNOHANG) != 0 || time() - $start > 12 * $timeout)) {
-                die "Job-master failed to start (no port file)\n";
+            if (time() - $start > $timeout) {
+                my $w = waitpid($job_server_pid, WNOHANG);
+                if ($w != 0 || time() - $start > 12 * $timeout) {
+                    # say which: it died (and how), or it is alive but silent
+                    my $why = $w == $job_server_pid
+                        ? sprintf('job-master %d exited, status %d%s', $job_server_pid, $? >> 8, ($? & 127) ? ", signal " . ($? & 127) : '')
+                        : $w < 0 ? "job-master $job_server_pid not waitable: $!"
+                        : sprintf('job-master %d wrote no port file in %ds', $job_server_pid, time() - $start);
+                    kill('TERM', $job_server_pid);   # don't leave an orphaned job-master behind
+                    die "Job-master failed to start (no port file: $why)\n";
+                }
             }
             select(undef, undef, undef, 0.1);
         }
@@ -590,6 +609,20 @@ sub start_job_server {
             # This shouldn't happen, but handle gracefully
         }
         warn "Job-master started (workers will connect asynchronously)\n" if $ENV{SMAK_DEBUG};
+    }
+}
+
+# A smak that exits without stop_job_server (a die, exit, or signal handled
+# by die) stops the job-master it started and neither shut down nor detached:
+# left running, it would hold the caller's terminal. Not in forked children.
+END {
+    our ($job_server_owner, $job_server_reused);
+    if ($job_server_pid && $job_server_socket && !$job_server_reused
+        && defined $job_server_owner && $job_server_owner == $$) {
+        my $status = $?;
+        kill('TERM', $job_server_pid);
+        waitpid($job_server_pid, 0);
+        $? = $status;
     }
 }
 
@@ -1580,7 +1613,7 @@ sub execute_command_sequential {
                     if (defined $builtin_exit) {
                         # Command was handled as built-in
                         if ($builtin_exit != 0) {
-                            $error = "smak: *** [$target] Error $builtin_exit\n";
+                            $error = "smak: *** [" . err_target($target) . "] Error $builtin_exit\n";
                             last;
                         }
                     } else {
@@ -1608,7 +1641,7 @@ sub execute_command_sequential {
                         $shell_exit //= marker_missing_status($?);
 
                         if ($shell_exit != 0) {
-                            $error = "smak: *** [$target] Error $shell_exit\n";
+                            $error = "smak: *** [" . err_target($target) . "] Error $shell_exit\n";
                             last;
                         }
                     }
@@ -1674,8 +1707,11 @@ sub execute_command_sequential {
 
     warn "DEBUG[" . __LINE__ . "]: Command executed, exit_code=$exit_code\n" if $ENV{SMAK_DEBUG};
 
+    if ($exit_code != 0 && $ignore_errors && !$silent_mode) {   # -s hides it, as in make
+        print STDERR "smak: [" . err_target($target) . "] Error $exit_code (ignored)\n";
+    }
     if ($exit_code != 0 && !$ignore_errors) {
-        my $err_msg = "smak: *** [$target] Error $exit_code\n";
+        my $err_msg = "smak: *** [" . err_target($target) . "] Error $exit_code\n";
         # stderr only, once: the die below is printed by smak.pl
         print $log_fh $err_msg if $report_mode && $log_fh;
         chdir($old_dir) if $old_dir;
@@ -2293,6 +2329,70 @@ sub restore_target_specific_vars {
     }
 }
 
+# The same for a job the job-master ran: its target as the makefile names it
+# (relative to the directory the recipe ran in), with the place of the
+# recipe's last line
+sub job_err_target {
+    my ($job) = @_;
+    my $shown = $job->{target};
+    $shown =~ s{^\Q$job->{exec_dir}\E/}{} if $job->{exec_dir} && $job->{exec_dir} ne '.';
+    my $locs = $job->{locs};
+    return ($locs && @$locs) ? "$locs->[-1]: $shown" : $shown;
+}
+
+# The target part of make's "*** [FILE:LINE: target] Error N"
+sub err_target {
+    my ($target) = @_;
+    return defined $recipe_loc ? "$recipe_loc: $target" : $target;
+}
+
+# The character that starts a recipe line (.RECIPEPREFIX, default tab);
+# undef for the default
+sub recipe_prefix {
+    my $rp = $MV{'.RECIPEPREFIX'};
+    return undef unless defined $rp;
+    $rp = expand_vars(format_output($rp));
+    return $rp eq '' ? undef : substr($rp, 0, 1);
+}
+
+# make's errors for a malformed ifeq/ifneq line
+sub check_conditional_syntax {
+    my ($line) = @_;
+    return unless $line =~ /^\s*(?:else\s+)?(ifn?eq)\b(.*)$/;
+    my ($kw, $rest) = ($1, $2);
+    die make_message("*** missing separator (ifeq/ifneq must be followed by whitespace).  Stop.") . "\n"
+        if $rest =~ /^\(/;
+    (my $args = $rest) =~ s/\s+#.*$//;
+    die make_message("*** invalid syntax in conditional.  Stop.") . "\n"
+        if $args !~ /\S/ || !(my @a = parse_ifeq_args($args));
+}
+
+# make's "missing separator" for a line that is not make syntax and does not
+# expand to nothing. Lines with ':' or '=' are left alone (smak may not know
+# every form make accepts), as are directives.
+sub check_missing_separator {
+    my ($line, $in_rule, $raw) = @_;   # $raw: the first physical line as written
+    return if $line !~ /\S/ || $line =~ /^\s*#/ || $line =~ /[:=]/;
+    return if $line =~ /^\t/;
+    return if $line =~ /^\s*(?:undefine|override|private|define|endef|load|-?s?include|vpath|export|unexport|else|endif|ifn?def|ifn?eq)\b/;
+    my $text = expand_vars(format_output(transform_make_vars($line)));
+    $text =~ s/\x00DOLLAR\x00/\$/g;
+    return if $text !~ /\S/;
+    my $hint = ($in_rule && ($raw // $line) =~ /^ {8}/ && !defined recipe_prefix())
+        ? ' (did you mean TAB instead of 8 spaces?)' : '';
+    die make_message("*** missing separator$hint.  Stop.") . "\n";
+}
+
+# A message as make words it: "FILE:LINE: text" while a makefile is read or
+# a recipe line is expanded, "smak: text" otherwise.
+sub make_message {
+    my ($text) = @_;
+    our $in_parse;
+    return "$parse_file:$parse_line: $text" if $in_parse && defined $parse_file && $parse_line;
+    return "$recipe_loc: $text" if defined $recipe_loc;
+    return "smak: $text";
+}
+
 # $(shell cmd) as make runs it: output with newlines turned into spaces and
 # the trailing one dropped; a failed command yields "".
 our @parse_shell_log;   # [cmd, output] of each $(shell) run while parsing
@@ -2732,13 +2832,14 @@ sub expand_vars {
                                    : (@args >= 3 ? $lazy->(join(',', @args[2 .. $#args])) : '');
                 }
             } elsif ($func eq 'error') {
-                # $(error message) — make would exit; we warn and emit empty
+                # $(error message): make stops here. die: the batch run
+                # prints it and exits 2; a persistent smak reports it and
+                # stays up.
                 $parse_side_effects = 1;
-                warn "smak: *** " . unescape_dollars($args[0] // '') . ".  Stop.\n";
-                $replacement = '';
+                die make_message('*** ' . unescape_dollars(join(',', @args)) . '.  Stop.') . "\n";
             } elsif ($func eq 'warning') {
                 $parse_side_effects = 1;
-                warn "smak: " . unescape_dollars($args[0] // '') . "\n";
+                warn make_message(unescape_dollars(join(',', @args))) . "\n";
                 $replacement = '';
             } elsif ($func eq 'call') {
                 # $(call var,a1,a2,...): var's value with $(0), $(1).. bound
@@ -3070,7 +3171,7 @@ sub split_shell_list {
 # its output (newlines become spaces) as a recursive variable, like GNU make.
 sub normalize_assignment_op {
     my ($op, $value) = @_;
-    return (':=', $value) if $op eq '::=';
+    return (':=', $value) if $op eq '::=' || $op eq ':::=';
     return ($op, $value) unless $op eq '!=';
     my $cmd = expand_vars(format_output(transform_make_vars($value)));
     $cmd =~ s/\x00DOLLAR\x00/\$/g;   # $$ in the makefile is a literal $
@@ -3120,7 +3221,9 @@ sub make_line_reader {
     my @pending;
     return sub {
         unshift @pending, splice(@eval_lines) if @eval_lines;
-        my $line = @pending ? shift @pending : scalar <$fh>;
+        my $line;
+        if (@pending) { $line = shift @pending; }
+        else { $line = <$fh>; $reader_line++ if defined $line; }
         # a cached parse of this makefile holds for the same goals only
         $goals_mentioned = 1 if defined $line && index($line, 'MAKECMDGOALS') >= 0;
         return $line;
@@ -3431,6 +3534,8 @@ sub parse_makefile {
     undef $default_target;
     $parse_side_effects = 0;
     local $in_parse = 1;
+    local $parse_file = $makefile_path;
+    local ($parse_line, $reader_line) = (0, 0);
     undo_exports();   # of an earlier parse in this process
 
     # Always initialize ignore_dirs from environment (not saved in cache)
@@ -3456,6 +3561,8 @@ sub parse_makefile {
     # via 'do' may have set it as a side effect)
     undef $default_target;
     %fixed_rule = ();
+    %rule_locs = ();
+    %recipe_locs_by_text = ();
     %fixed_deps = ();
     %pattern_rule = ();
     %pattern_deps = ();
@@ -3569,6 +3676,7 @@ sub parse_makefile {
 
     my @current_targets;  # Array to handle multiple targets (e.g., "target1 target2:")
     my $current_rule = '';
+    my @current_rule_locs;
     my $current_type;  # 'fixed', 'pattern', or 'pseudo'
     my @current_deps;  # Track current dependencies for multi-output detection
     my @current_suffix_targets;  # Track suffix rule targets separately
@@ -3590,6 +3698,8 @@ sub parse_makefile {
         }
 
         return unless @current_targets;
+        $recipe_locs_by_text{$current_rule} //= [@current_rule_locs]
+            if @current_rule_locs && $current_rule =~ /\S/;
 
         # Detect multi-output pattern rules
         # If we have multiple pattern targets with the same prerequisites and command,
@@ -3635,6 +3745,7 @@ sub parse_makefile {
                 # Only overwrite if no rule exists or existing rule is empty (GNU make: first rule with commands wins)
                 if (!exists $fixed_rule{$key} || !defined $fixed_rule{$key} || $fixed_rule{$key} !~ /\S/) {
                     $fixed_rule{$key} = $current_rule;
+                    $rule_locs{$key} = [@current_rule_locs] if @current_rule_locs;
                     # make lists the prerequisites of the rule with the recipe
                     # first, so $< is its first one (git: `help.o:
                     # command-list.h` before `$(OBJECTS): %.o: %.c ...`; smak
@@ -3663,6 +3774,7 @@ sub parse_makefile {
         @current_targets = ();
         @current_deps = ();
         $current_rule = '';
+        @current_rule_locs = ();
         $current_type = undef;
     };
 
@@ -3675,6 +3787,14 @@ sub parse_makefile {
     my $skip_recipe_lines = 0;   # after a rule whose target list is empty
     while (defined(my $line = $read_line->())) {
         chomp $line;
+        $parse_line = $reader_line;
+        # .RECIPEPREFIX: its first character starts a recipe line, not a tab
+        if ((@current_targets || @current_suffix_targets) && defined(my $rp = recipe_prefix())) {
+            if ($rp ne "\t" && substr($line, 0, 1) eq $rp) { substr($line, 0, 1) = "\t"; }
+            elsif ($rp ne "\t" && $line =~ /^\t/) { $line =~ s/^\t+/ /; }
+        }
+        check_conditional_syntax($line) unless $line =~ /^\t/ && (@current_targets || @current_suffix_targets);
+        my $raw_line = $line;   # as written (leading spaces are stripped below)
 
         # Handle line continuations.  Outside recipes GNU make turns a
         # backslash-newline and the whitespace around it into one space;
@@ -3996,7 +4116,7 @@ sub parse_makefile {
 
         # Variable assignment (may have leading spaces inside conditionals,
         # but NOT tab-prefixed which would be a recipe line)
-        if (!$is_recipe_line && $line =~ /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(::=|[:?+!]?=)\s*(.*)$/) {
+        if (!$is_recipe_line && $line =~ /^\s*([A-Za-z_.][A-Za-z0-9_.-]*)\s*(:::=|::=|[:?+!]?=)\s*(.*)$/) {
             $save_current_rule->();
             my ($var, $op, $value) = ($1, $2, $3);
             ($op, $value) = normalize_assignment_op($op, $value);
@@ -4085,6 +4205,7 @@ sub parse_makefile {
                 @current_targets = ();
                 @current_suffix_targets = ();
                 $current_rule = '';
+                @current_rule_locs = ();
                 $skip_recipe_lines = 1;
                 next;
             }
@@ -4162,6 +4283,7 @@ sub parse_makefile {
                 @current_targets = ();
                 @current_suffix_targets = ();
                 $current_rule = '';
+                @current_rule_locs = ();
                 $skip_recipe_lines = 1;
                 next;
             }
@@ -4235,6 +4357,7 @@ sub parse_makefile {
             @current_deps = @deps;  # Store dependencies for multi-output detection
             $current_type = classify_target($current_targets[0]) if @current_targets;
             $current_rule = defined $inline_recipe ? transform_make_vars($inline_recipe) . "\n" : '';
+            @current_rule_locs = defined $inline_recipe ? ("$parse_file:$parse_line") : ();
 
             # For pattern rules, check if ALL dependencies would be filtered
             # If so, discard the entire rule by clearing @current_targets
@@ -4354,8 +4477,13 @@ sub parse_makefile {
             # Transform $(VAR) and $X to $MV{VAR} and $MV{X}
             $cmd = transform_make_vars($cmd);
             $current_rule .= "$cmd\n";
+            push @current_rule_locs, "$parse_file:$parse_line";
             next;
         }
+
+        # A line that is no rule, assignment or directive: make stops with
+        # "missing separator" unless it expands to nothing
+        check_missing_separator($line, scalar(@current_targets), $raw_line);
 
         # If we get here with a current target, save it
         $save_current_rule->() if @current_targets;
@@ -4429,9 +4557,12 @@ sub parse_included_makefile {
     my $key_makefile = $include_key_makefile // $makefile;
     local $include_key_makefile = $key_makefile;
     $makefile = $include_path;
+    local $parse_file = $include_path;
+    local ($parse_line, $reader_line) = (0, 0);
 
     my @current_targets;  # Array to handle multiple targets
     my $current_rule = '';
+    my @current_rule_locs;
     my $current_type;
     my @current_deps;  # Track current dependencies for multi-output detection
     my @current_suffix_targets;  # Track suffix rule targets separately
@@ -4448,6 +4579,8 @@ sub parse_included_makefile {
         }
 
         return unless @current_targets;
+        $recipe_locs_by_text{$current_rule} //= [@current_rule_locs]
+            if @current_rule_locs && $current_rule =~ /\S/;
 
         # Detect multi-output pattern rules (same as in main parse_makefile)
         my @pattern_targets = grep { classify_target($_) eq 'pattern' } @current_targets;
@@ -4474,6 +4607,7 @@ sub parse_included_makefile {
                 # Only overwrite if no rule exists or existing rule is empty (GNU make: first rule with commands wins)
                 if (!exists $fixed_rule{$key} || !defined $fixed_rule{$key} || $fixed_rule{$key} !~ /\S/) {
                     $fixed_rule{$key} = $current_rule;
+                    $rule_locs{$key} = [@current_rule_locs] if @current_rule_locs;
                     # make lists the prerequisites of the rule with the recipe
                     # first, so $< is its first one (git: `help.o:
                     # command-list.h` before `$(OBJECTS): %.o: %.c ...`; smak
@@ -4501,6 +4635,7 @@ sub parse_included_makefile {
         @current_targets = ();
         @current_deps = ();
         $current_rule = '';
+        @current_rule_locs = ();
         $current_type = undef;
     };
 
@@ -4511,6 +4646,14 @@ sub parse_included_makefile {
     my $skip_recipe_lines = 0;   # after a rule whose target list is empty
     while (defined(my $line = $read_line->())) {
         chomp $line;
+        $parse_line = $reader_line;
+        # .RECIPEPREFIX: its first character starts a recipe line, not a tab
+        if ((@current_targets || @current_suffix_targets) && defined(my $rp = recipe_prefix())) {
+            if ($rp ne "\t" && substr($line, 0, 1) eq $rp) { substr($line, 0, 1) = "\t"; }
+            elsif ($rp ne "\t" && $line =~ /^\t/) { $line =~ s/^\t+/ /; }
+        }
+        check_conditional_syntax($line) unless $line =~ /^\t/ && (@current_targets || @current_suffix_targets);
+        my $raw_line = $line;   # as written (leading spaces are stripped below)
 
         # Handle line continuations.  Outside recipes GNU make turns a
         # backslash-newline and the whitespace around it into one space;
@@ -4742,7 +4885,7 @@ sub parse_included_makefile {
 
         # Variable assignment (may have leading spaces inside conditionals,
         # but NOT tab-prefixed which would be a recipe line)
-        if (!$is_recipe_line && $line =~ /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(::=|[:?+!]?=)\s*(.*)$/) {
+        if (!$is_recipe_line && $line =~ /^\s*([A-Za-z_.][A-Za-z0-9_.-]*)\s*(:::=|::=|[:?+!]?=)\s*(.*)$/) {
             $save_current_rule->();
             my ($var, $op, $value) = ($1, $2, $3);
             ($op, $value) = normalize_assignment_op($op, $value);
@@ -4829,6 +4972,7 @@ sub parse_included_makefile {
                 @current_targets = ();
                 @current_suffix_targets = ();
                 $current_rule = '';
+                @current_rule_locs = ();
                 $skip_recipe_lines = 1;
                 next;
             }
@@ -4900,6 +5044,7 @@ sub parse_included_makefile {
                 @current_targets = ();
                 @current_suffix_targets = ();
                 $current_rule = '';
+                @current_rule_locs = ();
                 $skip_recipe_lines = 1;
                 next;
             }
@@ -4964,6 +5109,7 @@ sub parse_included_makefile {
             @current_deps = @deps;  # Store dependencies for multi-output detection
             $current_type = classify_target($current_targets[0]) if @current_targets;
             $current_rule = defined $inline_recipe ? transform_make_vars($inline_recipe) . "\n" : '';
+            @current_rule_locs = defined $inline_recipe ? ("$parse_file:$parse_line") : ();
 
             # Store dependencies for all non-suffix targets
             for my $target (@non_suffix_targets) {
@@ -5038,8 +5184,13 @@ sub parse_included_makefile {
 
             $cmd = transform_make_vars($cmd);
             $current_rule .= "$cmd\n";
+            push @current_rule_locs, "$parse_file:$parse_line";
             next;
         }
+
+        # A line that is no rule, assignment or directive: make stops with
+        # "missing separator" unless it expands to nothing
+        check_missing_separator($line, scalar(@current_targets), $raw_line);
 
         # If we get here with a current target, save it
         $save_current_rule->() if @current_targets;
@@ -5068,6 +5219,13 @@ sub parse_included_makefile {
 }
 
 sub get_default_target {
+    # .DEFAULT_GOAL set by the makefile wins over its first target
+    my $dg = $cmd_vars{'.DEFAULT_GOAL'} // $MV{'.DEFAULT_GOAL'};
+    if (defined $dg) {
+        $dg = expand_vars(format_output($dg));
+        $dg =~ s/^\s+|\s+$//g;
+        return $dg if $dg ne '';
+    }
     return $default_target;
 }
 
@@ -5394,6 +5552,8 @@ sub save_state_cache {
 
     # Save rules and dependencies
     _save_hash($fh, "fixed_rule", \%fixed_rule);
+    _save_hash($fh, "rule_locs", \%rule_locs);
+    _save_hash($fh, "recipe_locs_by_text", \%recipe_locs_by_text);
     _save_hash($fh, "fixed_deps", \%fixed_deps);
     _save_hash($fh, "fixed_order_only", \%fixed_order_only);
     _save_hash($fh, "pattern_rule", \%pattern_rule);
@@ -5716,6 +5876,8 @@ sub parse_ninja {
 
     # Reset state
     %fixed_rule = ();
+    %rule_locs = ();
+    %recipe_locs_by_text = ();
     %fixed_deps = ();
     %pattern_rule = ();
     %pattern_deps = ();
@@ -7744,8 +7906,24 @@ sub build_target {
             '*' => $stem // '',
         );
 
-        # Expand variables (auto vars are resolved inside expand_vars)
-        my $expanded = expand_vars($converted);
+        # Expand variables (auto vars are resolved inside expand_vars), each
+        # recipe line with its place in the makefile ($recipe_loc: $(error)
+        # in it, and "[FILE:LINE: target] Error N"); make expands all of a
+        # recipe's lines before it runs the first
+        my $locs = ($matched_key && defined $fixed_rule{$matched_key} && $fixed_rule{$matched_key} eq $rule)
+            ? $rule_locs{$matched_key} : $recipe_locs_by_text{$rule};
+        my (@exp_parts, @line_locs);
+        {
+            my @src = split /\n/, $converted, -1;
+            pop @src if @src && $src[-1] eq '' && $converted =~ /\n\z/;
+            for my $i (0 .. $#src) {
+                local $recipe_loc = $locs ? $locs->[$i] : undef;
+                my $e = expand_vars($src[$i]);
+                push @exp_parts, $e;
+                push @line_locs, $recipe_loc;   # one per source line
+            }
+        }
+        my $expanded = join("\n", @exp_parts) . ($converted =~ /\n\z/ ? "\n" : '');
         # A multi-line expansion (git's `define version_gen` body) splits into
         # recipe lines only at unescaped newlines: backslash-newline continues
         # the shell command, as in make
@@ -7797,7 +7975,11 @@ sub build_target {
         delete $ENV{$_} for grep { !defined $renv->{$_} } keys %$renv;
 
         # Execute each command line
+        my @run_locs = map { my $e = $exp_parts[$_]; ($line_locs[$_]) x scalar(my @l = split /\n/, ($e =~ s/\\\n/\x00BSNL\x00/gr), -1) } 0 .. $#exp_parts;
+        my $line_idx = -1;
         for my $cmd_line (split /\n/, $expanded) {
+            $line_idx++;
+            local $recipe_loc = $run_locs[$line_idx];
             my $echoed_line = 0;  # a sub-make line is echoed before it runs
             warn "DEBUG[" . __LINE__ . "]:     Processing command line\n" if $ENV{SMAK_DEBUG};
             next unless $cmd_line =~ /\S/;  # Skip empty lines
@@ -7935,7 +8117,7 @@ sub build_target {
                             last;
                         }
                         if ($exit != 0) {
-                            die "smak: *** [$target] Error $exit\n" unless $ignore_errors;
+                            die "smak: *** [" . err_target($target) . "] Error $exit\n" unless $ignore_errors;
                             last;  # && semantics: stop on failure
                         }
                     }
@@ -7963,7 +8145,7 @@ sub build_target {
                 # Execute the built-in rm
                 my $result = builtin_rm(@args);
                 if (!$result && !$ignore_errors) {
-                    die "smak: *** [$target] Error 1\n";
+                    die "smak: *** [" . err_target($target) . "] Error 1\n";
                 }
                 next;
             }
@@ -8007,7 +8189,7 @@ sub build_target {
                     }
                     # A failed sub-make fails this target, as in make
                     if ($exit != 0 && !$ignore_errors) {
-                        die "smak: *** [$target] Error $exit\n";
+                        die "smak: *** [" . err_target($target) . "] Error $exit\n";
                     }
 
 
@@ -12815,7 +12997,24 @@ sub run_job_master {
 
     # Wait for initial master connection
     vprint "Waiting for master connection...\n";
-    our $master_socket = $master_server->accept();
+    # Only while the smak that started it lives: a job-master whose smak
+    # died before connecting would otherwise wait here for ever, holding the
+    # caller's terminal (a make run under a pty never sees EOF).
+    our $master_socket;
+    {
+        my $parent = getppid();
+        my $sel = IO::Select->new($master_server);
+        until ($master_socket) {
+            if ($sel->can_read(1)) {
+                $master_socket = $master_server->accept();
+                last if $master_socket;
+            }
+            if ($parent == 1 || !kill(0, $parent)) {
+                remove_connect_files();
+                POSIX::_exit(1);
+            }
+        }
+    }
     die "Failed to accept master connection\n" unless $master_socket;
     $master_socket->autoflush(1);
     vprint "Master connected
@@ -14690,6 +14889,9 @@ sub run_job_master {
                 order_only_deps => [map { target_with_prefix($_, $prefix) } @order_only_deps],  # Store order-only deps
                 recheck_after_deps => ($rebuild_via_deps{$target} && !$is_phony) ? 1 : 0,
                 env => recipe_env(),  # target-specific exported values
+                # where the recipe's lines are, for "[FILE:LINE: target] Error N"
+                locs => (($fixed_rule{$key} // "\0") eq $rule ? $rule_locs{$key} : undef)
+                        // $recipe_locs_by_text{$rule},
             };
             # An intermediate file made by this build is deleted when it ends
             if ($depth > 0 && !$dry_run_mode && !-e ($target =~ m{^/} ? $target : "$dir/$target")
@@ -15431,6 +15633,8 @@ sub run_job_master {
             command => $job->{command},
             siblings => $job->{siblings} || [],
             layer => $job->{layer} // 0,
+            locs => $job->{locs},  # recipe lines' places (error messages)
+            env => $job->{env},    # kept for a retry
         };
 
         # Send task to worker with split commands for efficient execution
@@ -16659,6 +16863,8 @@ sub run_job_master {
                 command => $job->{command},
                 siblings => $job->{siblings} || [],  # Multi-output siblings
                 layer => $job->{layer},  # Track layer for completion checking
+                locs => $job->{locs},  # recipe lines' places (error messages)
+                env => $job->{env},    # kept for a retry
                 started => 0,
                 output => [],  # Capture output for error analysis
             };
@@ -17342,7 +17548,7 @@ sub run_job_master {
                                     $failed_targets{$job->{target}} = $exit_code;
                                     $max_exit_code = $exit_code if $exit_code > $max_exit_code;
                                 }
-                                print STDERR "Task $task_id FAILED: $job->{target} (exit code $exit_code)\n";
+                                print STDERR "Task $task_id FAILED: $job->{target} (exit code $exit_code)\n" if $ENV{SMAK_DEBUG};
 
                                 # Stop on failure unless keep_going is set
                                 if (!$stop_requested && note_job_failure()) {
@@ -17354,7 +17560,9 @@ sub run_job_master {
                                         $failed_targets{$comp_target} = $exit_code;
                                     }
                                     %pending_composite = ();
-                                    print STDERR "smak: *** [$job->{target}] Error $exit_code\n";
+                                    print STDERR "smak: *** [" . job_err_target($job) . "] Error $exit_code\n";
+                                    # make waits for the jobs still running before it stops
+                                    print STDERR "smak: *** Waiting for unfinished jobs....\n" if grep { $_ ne $task_id } keys %running_jobs;
                                     fail_all_child_relays($exit_code);
                                 }
 
@@ -20018,7 +20226,7 @@ sub run_job_master {
                                 $failed_targets{$job->{target}} = $exit_code;
                                 $max_exit_code = $exit_code if $exit_code > $max_exit_code;
                             }
-                            print STDERR "Task $task_id FAILED: $job->{target} (exit code $exit_code)\n";
+                            print STDERR "Task $task_id FAILED: $job->{target} (exit code $exit_code)\n" if $ENV{SMAK_DEBUG};
 
                             # Stop on failure unless keep_going is set
                             if (!$stop_requested && note_job_failure()) {
@@ -20030,7 +20238,9 @@ sub run_job_master {
                                     $failed_targets{$comp_target} = $exit_code;
                                 }
                                 %pending_composite = ();
-                                print STDERR "smak: *** [$job->{target}] Error $exit_code\n";
+                                print STDERR "smak: *** [" . job_err_target($job) . "] Error $exit_code\n";
+                                # make waits for the jobs still running before it stops
+                                print STDERR "smak: *** Waiting for unfinished jobs....\n" if grep { $_ ne $task_id } keys %running_jobs;
                                 fail_all_child_relays($exit_code);
                             }
                         }

@@ -85,6 +85,53 @@ hypothesis. Tick off (replace `- [ ]` with `- [x]`) when fixed.
   7 of 170 passed before; now 161, the same 161 as with GNU make (143 VCDs
   identical, 135 stores pass).
 
+### GNU make 4.4.1 test suite: first batches — FIXED 2026-12-08
+
+GNU make's own suite (tests/ of the Debian make-dfsg 4.4.1 source, run with
+/tmp/run-gmake-tests-on-smak.sh: `run_make_tests.pl -make smak`; GNU make
+itself passes all 1445 tests there). The first run stopped at its probes;
+the second gave 1096 failures in 103 of 135 categories. Fixed so far:
+
+- [x] Command line: bundled short options (`-sf x.mk`, `-kj4`, `-fFILE`),
+  `-v` = --version, exit status 2 for a failed build, `*** [t] Error N` once
+  on stderr, GNU wording for no makefile / missing `-f` file / empty
+  makefile; goals without a makefile use the built-in rules (99a826c).
+- [x] "Nothing to be done for 'X'." / "'X' is up to date." for goals
+  (6676259; 287 failing cases expected one).
+- [x] Locations: make_line_reader counts lines; `$(error)` stops with
+  "FILE:LINE: *** text.  Stop." (it only warned), `$(warning)` gets
+  "FILE:LINE:", recipe failures say "[FILE:LINE: target] Error N" (each
+  recipe line's place is recorded by the parsers, cached, carried by jobs),
+  a `-` line's failure prints "... Error N (ignored)", recipe lines are
+  expanded one by one with their place. Under -j: no "Task N FAILED" /
+  "Job failed" noise, "*** Waiting for unfinished jobs....".
+- [x] Parse errors: "missing separator" (with the "did you mean TAB instead
+  of 8 spaces?" hint), "ifeq/ifneq must be followed by whitespace",
+  "invalid syntax in conditional". Only for lines without ':' or '=' that
+  are not directives and expand to something: smak may not know every form
+  make accepts, and an error there would break builds that work.
+- [x] `.RECIPEPREFIX`, `.DEFAULT_GOAL`, variable names with `.` and `-`,
+  `:::=`.
+- [x] A batch smak that died before connecting to its job-master (or
+  without stopping it) left the job-master waiting in accept() for ever,
+  holding the caller's terminal: Verilator's driver (make under a pty)
+  hung on 2 of ~200 builds, 2026-12-08. The job-master now gives up when
+  the smak that started it is gone; the front-end stops it on the port-file
+  timeout and in an END block (not when reused or detached, not in forked
+  children).
+- [ ] **Job-master that never writes its port file:** in the 2026-12-08
+  Verilator run (20 tests at once, each `smak -j 2`/`-j 20`), 2 of ~200
+  builds failed "Job-master failed to start (no port file)"; before the
+  fix above the same failure left the job-master waiting and hung the
+  driver. Normally a job-master is up in 0.3 s. Not reproduced alone; the
+  message now says whether the job-master died (with its status) or stayed
+  silent.
+- **Still open from these categories:** under -j a goal's recipe is
+  expanded before the job-master has made its prerequisites (`$(error)` in
+  it fires first); a multi-line recipe failing under -j is reported at its
+  last line (the worker does not say which line failed); messages from a
+  sub-make lack make's `smak[1]:` level prefix (MAKELEVEL).
+
 ### GNU make features missing or different (found 2026-12-07, compared with GNU make 4.4.1)
 
 smak is meant to be a drop-in GNU make. Each of these was compared with

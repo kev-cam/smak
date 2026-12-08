@@ -1201,7 +1201,11 @@ if (SmakCMake::is_cmake_build_dir('.')) {
         \%Smak::MV, $makefile);
     $Smak::default_target //= 'all';
 } else {
-    parse_makefile($makefile);
+    # $(error) and syntax errors stop make with status 2
+    eval { parse_makefile($makefile); 1 } or do {
+        print STDERR $@;
+        exit 2;
+    };
     Smak::remake_missing_includes($makefile);
 }
 
@@ -1423,7 +1427,7 @@ if (!$debug) {
                 my ($target, $exit_code) = ($1, $2);
                 delete $Smak::in_progress{$target};
                 if ($exit_code != 0) {
-                    warn "Job failed: $target (exit $exit_code)\n" unless $Smak::silent_mode;
+                    warn "Job failed: $target (exit $exit_code)\n" if $verbose;
                     $job_server_exit_code = $exit_code if $exit_code > $job_server_exit_code;
                 }
             }

@@ -12,7 +12,7 @@ d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; cd "$d"
 fail=0
 
 out=$($SMAK --version 2>&1); rc=$?
-if [ $rc -eq 0 ] && grep -q '^smak ' <<<"$out"; then
+if [ $rc -eq 0 ] && grep -q 'smak ' <<<"$out"; then
     echo "PASS: --version ($out)"
 else
     echo "FAIL: --version rc=$rc: $out"; fail=1

@@ -512,7 +512,8 @@ if ($help) {
 }
 
 if ($version) {
-    print "smak $Smak::VERSION\n";
+    print "GNU Make $Smak::GNU_MAKE_VERSION compatible: smak $Smak::VERSION\n",
+          "Built for ", Smak::make_host(), "\n";
     exit 0;
 }
 

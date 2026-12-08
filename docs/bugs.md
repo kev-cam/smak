@@ -5,7 +5,7 @@ hypothesis. Tick off (replace `- [ ]` with `- [x]`) when fixed.
 
 ## Open
 
-### Verilator model makefiles: indented rules, nested includes, VPATH in includes, prerequisite-less pattern recipes (-j deadlock), `$<`, `$|` — FIXED 2026-12-07
+### Verilator model makefiles: indented rules, nested includes, VPATH in includes, prerequisite-less pattern recipes (-j deadlock), `$<`, `$|`, `--version`, target-specific export — FIXED 2026-12-07
 
 - [x] **FIXED (2026-12-07):** a line indented with spaces is read as an
   ordinary makefile line in both parsers (only a tab in a rule context
@@ -63,15 +63,47 @@ hypothesis. Tick off (replace `- [ ]` with `- [x]`) when fixed.
      object, marked the archive "pending" and returned; nothing queued the
      archive, and the binary waited for it: "Deadlock detected ... 3 jobs
      queued, 20 workers ready, but nothing running" (t_ccache_report).
-- **Still open, found on the way:**
-  - `smak --version` prints `smak 1.0`. Verilator's driver looks for
-    `make X.Y` in it, gets "none", and t_flag_csplit* then crash in
-    `float('none')` (a bug in those tests: they mean to skip). With a
-    wrapper reporting "GNU Make 4.4 compatible" all six csplit runs pass.
-    Whether smak should say so is the owner's call.
+- **Found on the way, FIXED the same day** (`test/test_make_identity.sh`,
+  41 checks; the installed 20d4ff5 fails 38):
+  - `smak --version` printed `smak 1.0`. Verilator's driver looks for
+    `make X.Y` in it, got "none", and t_flag_csplit* then crashed in
+    `float('none')` (a bug in those tests: they mean to skip). It now
+    prints `GNU Make 4.4.1 compatible: smak 1.0` / `Built for <host>`, and
+    `$(MAKE_VERSION)`, `$(MAKE_HOST)`, `$(.FEATURES)` (only what smak
+    implements) and `$(.VARIABLES)` are set; they were empty.
   - Target-specific `export` (`$(VK_OBJS): export CCACHE_LOGFILE=...`)
-    is still not implemented (see "Variable features not implemented"):
-    t_ccache_report's report says "All object files up to date".
+    exported nothing, and a target-specific value of an exported or
+    environment variable never reached the recipe (t_ccache_report's
+    report said "All object files up to date"). `parse_target_var` reads
+    `export`/`override`/`private` and `!=`/`::=`/`:::=` on target lines;
+    `recipe_env` gives the recipe's environment under target-specific
+    values, in the sequential path and as the job's `env` under -j, and
+    adds the names to SMAK_EXPORTS so a sub-make passes them on.
+    `target: override VAR = v` now beats a command-line VAR (and a plain
+    target value no longer does).
+- **Verilator's suite with `MAKE=smak` (surfer-ams `run-verilator.sh`):**
+  7 of 170 passed before; now 161, the same 161 as with GNU make (143 VCDs
+  identical, 135 stores pass).
+
+### GNU make features missing or different (found 2026-12-07, compared with GNU make 4.4.1)
+
+smak is meant to be a drop-in GNU make. Each of these was compared with
+`make` 4.4.1 on a small makefile; none has a fix yet.
+
+- [ ] `undefine V` leaves V defined (`$(origin V)` says `file`).
+- [ ] `.ONESHELL:` is ignored: each recipe line runs in its own shell.
+- [ ] Grouped targets `a b &: ; cmd` run the recipe once per target.
+- [ ] `.EXTRA_PREREQS = e` is ignored.
+- [ ] Archive member targets `lib.a(m.o)` are not built (`ar` never runs).
+- [ ] `.SECONDEXPANSION:` is ignored: `all: $$(X)` keeps `$(X)` literally,
+  so `$^` reaches the shell as `$(X)` and runs X as a command.
+- [ ] `target: private V = p` is not applied to the target at all.
+- [ ] `$(let ...)`, `$(intcmp ...)` and `$(file ...)` are unknown functions
+  (smak warns and expands them to nothing).
+- [ ] `$(error ...)` only warns; make stops there.
+- [ ] `$(flavor V)` says `recursive` for a simply expanded variable.
+- [ ] GNU make's own test suite (tests/ in the make 4.4.1 source, ~1000
+  cases) has not been run against smak; it is the obvious conformance gate.
 
 ### Elmer FEM 26.2: interpreter configure gaps (now fall back to cmake)
 
@@ -499,11 +531,11 @@ without a message.
   empty.
 - [ ] Substitution reference in braces: `${SRCS:.c=.o}` is passed to the
   shell unexpanded ("Bad substitution"); `$(SRCS:.c=.o)` works.
-- [ ] Bare `export` / `.EXPORT_ALL_VARIABLES` (export everything) and
-  target-specific `target: export VAR = v` export nothing.
+- [ ] Bare `export` / `.EXPORT_ALL_VARIABLES` (export everything) export
+  nothing. (Target-specific `target: export VAR = v`: fixed 2026-12-07.)
 - [ ] Exported values are expanded once per makefile, when it has been read,
-  not for every recipe line as in make (differs only for values that depend
-  on the target or have side effects).
+  not for every recipe line as in make (differs only for values with side
+  effects; target-specific values are applied per recipe since 2026-12-07).
 
 ### CMake interpreter: configure never re-runs; Xyce feature option evaluated differently from cmake — FIXED 2026-10-10
 

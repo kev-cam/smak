@@ -14,6 +14,18 @@ use Carp 'verbose'; # for debug trace
 	            # print STDERR Carp::confess( @_ ) if $ENV{SMAK_DEBUG};
 
 our $VERSION = '1.0';
+# The GNU make whose behaviour smak follows: `smak --version` and
+# $(MAKE_VERSION) report it, so scripts that check for GNU make (Verilator's
+# test driver, configure scripts) accept smak.
+our $GNU_MAKE_VERSION = '4.4.1';
+our $FEATURES = 'target-specific order-only else-if shortest-stem notintermediate';
+
+# $(MAKE_HOST): the build triplet GNU make was configured for
+sub make_host {
+    require POSIX;
+    my ($sys, undef, undef, undef, $mach) = POSIX::uname();
+    return $sys eq 'Linux' ? "$mach-pc-linux-gnu" : "$mach-" . lc($sys);
+}
 
 # Set process name visible in ps and /proc/*/comm
 # Uses prctl(PR_SET_NAME) on Linux
@@ -300,7 +312,7 @@ our %parsed_file_mtimes;  # Track [mtime, size] of all parsed makefiles for cach
 # Set when parsing ran $(info)/$(warning)/$(error): make prints those on
 # every run, so such a makefile is not cached (loading skips the parse).
 our $parse_side_effects = 0;
-our $CACHE_VERSION = 18;  # Increment to invalidate old caches (bumped: environment variables)
+our $CACHE_VERSION = 19;  # Increment to invalidate old caches (bumped: target-specific export/override/private)
 
 # Control variables
 our $timeout = 5;  # Timeout for print command evaluation in seconds
@@ -2143,11 +2155,63 @@ sub goal_has_rule {
     return 0;
 }
 
+# The right-hand side of `target: [export|override|private]... VAR op value`
+# as {var, op, value, export, override, private}, or undef when it is a
+# prerequisite list.
+sub parse_target_var {
+    my ($rhs) = @_;
+    my %mod;
+    while ($rhs =~ s/^(export|override|private)\s+(?=\S)//) {
+        my $kw = $1;
+        # `export` alone, or `export = x`, is an ordinary name
+        if ($rhs !~ /^[A-Za-z_.][\w.-]*\s*(?:[:?+!]|::|:::)?=/) { $rhs = "$kw $rhs"; last; }
+        $mod{$kw} = 1;
+    }
+    return undef unless $rhs =~ /^([A-Za-z_.][\w.-]*)\s*(:::=|::=|[:?+!]?=)\s*(.*)$/;
+    my ($var, $op, $value) = ($1, $2, $3);
+    $op = ':=' if $op eq '::=';
+    if ($op eq '!=') {
+        # `VAR != cmd`: the command runs when the line is read
+        $value = transform_make_vars(run_make_shell(unescape_dollars(expand_vars(format_output($value)))));
+        $op = '=';
+    }
+    return { var => $var, op => $op, value => $value, %mod };
+}
+
+our %tsv_active;  # targets whose target-specific values are in %MV now
+
+# The environment a recipe runs with, where it differs from %ENV: under
+# target-specific values an exported variable (and one exported only for the
+# target, `target: export VAR = v`) has the target's value, as GNU make
+# expands exported variables for each recipe. undef when nothing differs.
+sub recipe_env {
+    return undef unless %tsv_active;
+    our $in_parse;
+    local $in_parse = 0;
+    my %env;
+    my %names = (%env_vars, %exported_vars);
+    for my $name (sort keys %names) {
+        my $export = $exported_vars{$name};
+        next if defined $export && !$export;
+        next unless $export || !is_env_value($name);
+        my $internal = $cmd_vars{$name} // $MV{$name};
+        my $value = defined $internal ? unescape_dollars(expand_vars(format_output($internal))) : undef;
+        next if !defined $value && !exists $ENV{$name};
+        next if defined $value && defined $ENV{$name} && $ENV{$name} eq $value;
+        $env{$name} = $value;
+    }
+    return undef unless %env;
+    # A sub-make in the recipe passes these on to the job-server's workers
+    # with its own jobs (connect_to_job_server: CHILD_ENV)
+    my %all = map { $_ => 1 } split(' ', $ENV{SMAK_EXPORTS} // ''), keys %env;
+    $env{SMAK_EXPORTS} = join(' ', sort keys %all);
+    return \%env;
+}
+
 # Apply target-specific variables to %MV in an ephemeral context.
 # Returns a hashref of saved original values (pass to restore_target_specific_vars).
 # GNU make propagates target-specific variables to prerequisites, so this should
 # be called before building dependencies and restored after rule execution.
-our %tsv_active;  # targets whose target-specific values are in %MV now
 sub apply_target_specific_vars {
     my ($target) = @_;
     my %saved;
@@ -2172,6 +2236,16 @@ sub apply_target_specific_vars {
         my ($var, $op, $value) = @{$mod}{qw(var op value)};
         # Only save the original value once per variable (first modification wins)
         $saved{$var} = exists $MV{$var} ? $MV{$var} : undef unless exists $saved{$var};
+        if ($mod->{export}) {
+            $saved{"\0export"}{$var} = $exported_vars{$var} unless exists $saved{"\0export"}{$var};
+            $exported_vars{$var} = 1;
+        }
+        # A command-line value wins over the makefile's unless `override`
+        next if exists $cmd_vars{$var} && !$mod->{override};
+        if ($mod->{override} && exists $cmd_vars{$var}) {
+            $saved{"\0cmd"}{$var} = $cmd_vars{$var} unless exists $saved{"\0cmd"}{$var};
+            delete $cmd_vars{$var};
+        }
         if ($op eq '+=') {
             if (exists $MV{$var} && $MV{$var} ne '') {
                 $MV{$var} .= " $value";
@@ -2199,7 +2273,12 @@ sub apply_target_specific_vars {
 sub restore_target_specific_vars {
     my ($saved) = @_;
     delete $tsv_active{$saved->{"\0active"}} if defined $saved->{"\0active"};
-    for my $var (grep { $_ ne "\0active" } keys %$saved) {
+    for my $var (keys %{$saved->{"\0export"} || {}}) {
+        my $was = $saved->{"\0export"}{$var};
+        if (defined $was) { $exported_vars{$var} = $was; } else { delete $exported_vars{$var}; }
+    }
+    $cmd_vars{$_} = $saved->{"\0cmd"}{$_} for keys %{$saved->{"\0cmd"} || {}};
+    for my $var (grep { !/^\0/ } keys %$saved) {
         if (defined $saved->{$var}) {
             $MV{$var} = $saved->{$var};
         } else {
@@ -2746,7 +2825,9 @@ sub expand_vars {
         } else {
             # Simple variable reference
             # Check command-line variables first, then Makefile variables
-            $replacement = $cmd_vars{$content} // $MV{$content} // '';
+            $replacement = $content eq '.VARIABLES'
+                ? join(' ', grep { !/^(?:\d+|SMAK_\w*)$/ } sort keys %{{ %ENV, %MV, %cmd_vars }})
+                : $cmd_vars{$content} // $MV{$content} // '';
             # Convert any $MV{...} in the value to $(...) so they can be expanded
             $replacement = format_output($replacement);
         }
@@ -3456,6 +3537,13 @@ sub parse_makefile {
     $MV{PWD} = getcwd();
     $MV{CURDIR} = getcwd();
 
+    # What GNU make defines about itself; makefiles test these to pick
+    # features ($(MAKE_VERSION), $(filter else-if,$(.FEATURES))). Only the
+    # features smak implements are listed.
+    $MV{MAKE_VERSION} //= $GNU_MAKE_VERSION;
+    $MV{MAKE_HOST}    //= make_host();
+    $MV{'.FEATURES'}    = $FEATURES;
+
     # $(MAKEFILE_LIST) is the list of makefiles parsed so far. yosys uses
     # `YOSYS_SRC := $(dir $(firstword $(MAKEFILE_LIST)))` to locate itself.
     $MV{MAKEFILE_LIST} = $makefile_path;
@@ -4031,17 +4119,13 @@ sub parse_makefile {
             # Syntax: target: VAR op value (where op is =, :=, +=, ?=)
             # Distinguished from dependency lines by the assignment operator
             # after a variable name. E.g., "ghdl_mcode: GRT_FLAGS+=-DWITH_GNAT_RUN_TIME"
-            if ($deps_str =~ /^([A-Za-z_][A-Za-z0-9_]*)\s*([:?+]?=)\s*(.*)$/) {
-                my ($tsv_var, $tsv_op, $tsv_value) = ($1, $2, $3);
+            if (my $tsv = parse_target_var($deps_str)) {
                 # Store for each target (expanded names)
+                my ($tsv_var, $tsv_op, $tsv_value) = @{$tsv}{qw(var op value)};
                 my @targets = split /\s+/, $targets_str;
                 for my $target (grep { $_ ne '' } @targets) {
                     my $tsv_key = "$makefile\t$target";
-                    push @{$target_specific_vars{$tsv_key}}, {
-                        var   => $tsv_var,
-                        op    => $tsv_op,
-                        value => $tsv_value,
-                    };
+                    push @{$target_specific_vars{$tsv_key}}, { %$tsv };
                     warn "DEBUG: Target-specific variable: $target: $tsv_var $tsv_op $tsv_value\n" if $ENV{SMAK_DEBUG};
                 }
                 next;
@@ -4775,16 +4859,12 @@ sub parse_included_makefile {
 
             # Check for target-specific variable assignment
             # Syntax: target: VAR op value (where op is =, :=, +=, ?=)
-            if ($deps_str =~ /^([A-Za-z_][A-Za-z0-9_]*)\s*([:?+]?=)\s*(.*)$/) {
-                my ($tsv_var, $tsv_op, $tsv_value) = ($1, $2, $3);
+            if (my $tsv = parse_target_var($deps_str)) {
+                my ($tsv_var, $tsv_op, $tsv_value) = @{$tsv}{qw(var op value)};
                 my @targets = split /\s+/, $targets_str;
                 for my $target (grep { $_ ne '' } @targets) {
                     my $tsv_key = "$key_makefile\t$target";
-                    push @{$target_specific_vars{$tsv_key}}, {
-                        var   => $tsv_var,
-                        op    => $tsv_op,
-                        value => $tsv_value,
-                    };
+                    push @{$target_specific_vars{$tsv_key}}, { %$tsv };
                     warn "DEBUG: Target-specific variable (include): $target: $tsv_var $tsv_op $tsv_value\n" if $ENV{SMAK_DEBUG};
                 }
                 next;
@@ -5351,7 +5431,8 @@ sub save_state_cache {
         for my $mod (@$mods) {
             print $fh "        { var => " . _quote_string($mod->{var})
                      . ", op => " . _quote_string($mod->{op})
-                     . ", value => " . _quote_string($mod->{value}) . " },\n";
+                     . ", value => " . _quote_string($mod->{value})
+                     . join('', map { $mod->{$_} ? ", $_ => 1" : '' } qw(export override private)) . " },\n";
         }
         print $fh "    ],\n";
     }
@@ -7679,6 +7760,11 @@ sub build_target {
                 $expanded = '';
             }
         }
+
+        # Exported variables with the target's values (recipe_env)
+        my $renv = recipe_env() || {};
+        local @ENV{keys %$renv} = values %$renv;
+        delete $ENV{$_} for grep { !defined $renv->{$_} } keys %$renv;
 
         # Execute each command line
         for my $cmd_line (split /\n/, $expanded) {
@@ -14568,6 +14654,7 @@ sub run_job_master {
                 deps => [map { target_with_prefix($_, $prefix) } @deps],  # Store deps for dispatch lookup (compound targets)
                 order_only_deps => [map { target_with_prefix($_, $prefix) } @order_only_deps],  # Store order-only deps
                 recheck_after_deps => ($rebuild_via_deps{$target} && !$is_phony) ? 1 : 0,
+                env => recipe_env(),  # target-specific exported values
             };
             # An intermediate file made by this build is deleted when it ends
             if ($depth > 0 && !$dry_run_mode && !-e ($target =~ m{^/} ? $target : "$dir/$target")
@@ -17205,6 +17292,7 @@ sub run_job_master {
                                         command => $job->{command},
                                         silent => $job->{silent} || 0,
                                         layer => $retry_layer,
+                                        env => $job->{env},
                                     };
                                     add_job_to_layer($retry_job, $retry_layer);
                                     print STDERR "Auto-retry: re-queued '$job->{target}' to layer $retry_layer for retry\n" if $ENV{SMAK_DEBUG};

@@ -172,10 +172,18 @@ variables/MAKEFLAGS.
   later test with an `all` target then found it up to date).
 - [x] Recipe lines are echoed without their leading blanks (`	  cmd`,
   `@ cmd`).
-- [ ] **Under -j:** `-k` prints "Composite target 'all' FAILED because
-  dependency 'one' failed" instead of the failing recipe's "*** [..] Error
-  1" and "Target 'all' not remade because of errors."; a prerequisite that
-  cannot be made is not reported (the recipe runs).
+- [x] **Under -j** (job-master): `-k` prints the failing recipe's "*** [..]
+  Error N" and, for a goal, "Target 'all' not remade because of errors."
+  (the client prints it on the job-master's new NOT_REMADE message), after
+  the goal's other prerequisites are done; "Composite target ... FAILED"
+  and "Job 'x' FAILED: dependency ..." are debug output now. A prerequisite
+  that cannot be made fails with "No rule to make target" (the job-master
+  assumed it existed). A recipe line the job-master runs itself (`false`,
+  `echo`) that fails is reported and stops the build (it was silent and
+  the build went on).
+- [ ] Under -j, the error for a failing line the job-master runs itself can
+  come before that line's echo: the echo goes through the client (OUTPUT),
+  the error straight to stderr.
 - [ ] Implicit rule search uses a pattern rule whose prerequisites neither
   exist nor can be made (`a: b.o` with no b.c runs `cc -c b.c`: make says
   "No rule to make target 'b.o'"); features/implicit_search, 67 cases.

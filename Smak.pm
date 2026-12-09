@@ -4534,6 +4534,7 @@ sub parse_makefile {
 
             my $targets_str = substr($line, 0, $colon_pos);
             my $deps_str = substr($line, $colon_pos + 1);
+            $deps_str =~ s/^:(?!=)//;   # `target:: prereqs` (double-colon rule): not a prerequisite ':'
             # `target: prereqs ; recipe` - text after an unquoted ';' is the
             # first recipe line (not for target-specific variable assignments).
             my $inline_recipe;
@@ -5310,6 +5311,7 @@ sub parse_included_makefile {
 
             my $targets_str = substr($line, 0, $colon_pos);
             my $deps_str = substr($line, $colon_pos + 1);
+            $deps_str =~ s/^:(?!=)//;   # `target:: prereqs` (double-colon rule): not a prerequisite ':'
             # `target: prereqs ; recipe` - text after an unquoted ';' is the
             # first recipe line (not for target-specific variable assignments).
             my $inline_recipe;
@@ -14413,8 +14415,44 @@ sub run_job_master {
     # Recursively queue a target and all its dependencies
     our @recurse_log; # for debug
     our $recurse_limit = 20;
+    # The target whose prerequisite queue_target_recursive is looking at
+    our $jm_needed_by;
+
+    # make's "No rule to make target 'b', needed by 'a'.": the target fails;
+    # without -k the build stops (as for a failed recipe).
+    sub jm_unmakeable {
+        my ($full_target, $target) = @_;
+        print STDERR "$MKP: *** No rule to make target '$target'"
+            . (defined $jm_needed_by ? ", needed by '$jm_needed_by'" : '')
+            . ($keep_going ? ".\n" : ".  Stop.\n");
+        $in_progress{$full_target} = "failed";
+        $failed_targets{$full_target} = 2;
+        $Smak::max_exit_code = 2 if ($Smak::max_exit_code // 0) < 2;
+        if (!$stop_requested && note_job_failure()) {
+            $stop_requested = 1;
+            @job_queue = ();
+            for my $comp_target (keys %pending_composite) {
+                $in_progress{$comp_target} = "failed";
+                $failed_targets{$comp_target} = 2;
+            }
+            %pending_composite = ();
+            fail_all_child_relays(2);
+        } else {
+            fail_dependent_composite_targets($full_target, 2);
+        }
+    }
+
+    # A target not made because a prerequisite failed: the client says
+    # "Target 'X' not remade because of errors." for a goal under -k.
+    sub jm_not_remade {
+        my ($target, $sock) = @_;
+        $sock //= $master_socket;
+        print $sock "NOT_REMADE $target\n" if $sock && defined fileno($sock);
+    }
+
     sub queue_target_recursive {
         my ($target, $dir, $msocket, $depth, $prefix) = @_;
+        return if $stop_requested;   # the build stops: nothing more is queued
         $msocket ||= $master_socket;  # Use provided or fall back to global
         $prefix //= '';  # Path prefix from project root (e.g., "ivlpp" for targets in ivlpp/)
 
@@ -14967,6 +15005,7 @@ sub run_job_master {
 		    restore_target_specific_vars($tsv_saved);
 		    return;
 		} else {
+		    local $jm_needed_by = $target;
 		    queue_target_recursive($single_dep, $dir, $msocket, $depth+1, $prefix);
 		}
             }
@@ -15033,6 +15072,7 @@ sub run_job_master {
                     restore_target_specific_vars($tsv_saved);
                     return;
                 } else {
+                    local $jm_needed_by = $target;
                     queue_target_recursive($single_dep, $dir, $msocket, $depth+1, $prefix);
                 }
             }
@@ -15379,7 +15419,11 @@ sub run_job_master {
                     }
                     $in_progress{$full_target} = "failed";
                     $failed_targets{$full_target} = $failed_targets{$failed_deps[0]};
-                    print STDERR "Composite target '$full_target' FAILED due to failed dependency '$failed_deps[0]'\n";
+                    print STDERR "Composite target '$full_target' FAILED due to failed dependency '$failed_deps[0]'\n" if $ENV{SMAK_DEBUG};
+                    if ($msocket && defined fileno($msocket)) {
+                        jm_not_remade($full_target, $msocket);
+                        print $msocket "JOB_COMPLETE $full_target $failed_targets{$full_target}\n";
+                    }
                     check_child_completion($full_target, $failed_targets{$failed_deps[0]});
 		    reprompt();
                 } else {
@@ -15419,9 +15463,13 @@ sub run_job_master {
                 $completed_targets{$full_target} = 1;
                 $in_progress{$full_target} = "done";
                 print STDERR "Target '$full_target' exists at '$target_path', marking complete (no rule or deps)\n" if $ENV{SMAK_DEBUG};
+            } elsif ($depth > 0 && !exists $fixed_deps{"$makefile\t$target"}
+                     && !exists $fixed_rule{"$makefile\t$target"} && !is_declared_phony($target)
+                     && !-e resolve_vpath($target, $dir)) {
+                # make: no rule, no file: it cannot be made
+                jm_unmakeable($full_target, $target);
             } else {
-                # Target doesn't exist and has no rule to build it
-                # Like make, assume it exists (e.g., source files, .git metadata, etc.)
+                # A target of the makefile with no prerequisites and no recipe
                 $completed_targets{$full_target} = 1;
                 $in_progress{$full_target} = "done";
                 print STDERR "No rule for target '$full_target', assuming it exists\n" if $ENV{SMAK_DEBUG};
@@ -15726,7 +15774,8 @@ sub run_job_master {
 	            my $target = $job->{target};
 	            my $failed_dep = has_failed_dependency($target);
 	            if (defined $failed_dep) {
-	                print STDERR "Job '$target' FAILED: dependency '$failed_dep' failed\n";
+	                print STDERR "Job '$target' FAILED: dependency '$failed_dep' failed\n" if $ENV{SMAK_DEBUG};
+	                jm_not_remade($target);
 	                $in_progress{$target} = "failed";
 	                $failed_targets{$target} = $failed_targets{$failed_dep} || 1;
 	                fail_dependent_composite_targets($target, $failed_targets{$target});
@@ -15952,22 +16001,45 @@ sub run_job_master {
     }
 
     # Check if failed target is a dependency of any composite target, and fail them
+    # Under -k the composite waits for its other prerequisites first: make
+    # decides about a target once all of them are done.
     sub fail_dependent_composite_targets {
         my ($failed_target, $exit_code) = @_;
 
         for my $comp_target (keys %pending_composite) {
-            my $comp = $pending_composite{$comp_target};
+            my $comp = $pending_composite{$comp_target} or next;
             # Check if this failed target is in the composite's dependencies
-            if (grep { $_ eq $failed_target } @{$comp->{deps}}) {
-                print STDERR "Composite target '$comp_target' FAILED because dependency '$failed_target' failed (exit code $exit_code)\n";
-                $in_progress{$comp_target} = "failed";
-                $failed_targets{$comp_target} = $exit_code;
-                if ($comp->{master_socket} && defined fileno($comp->{master_socket})) {
-                    print {$comp->{master_socket}} "JOB_COMPLETE $comp_target $exit_code\n";
-                }
-                check_child_completion($comp_target, $exit_code);
-                delete $pending_composite{$comp_target};
+            next unless grep { $_ eq $failed_target } @{$comp->{deps}};
+            print STDERR "Composite target '$comp_target': dependency '$failed_target' failed (exit code $exit_code)\n" if $ENV{SMAK_DEBUG};
+            $comp->{failed} //= $exit_code;
+            $comp->{deps} = $keep_going ? [grep { $_ ne $failed_target } @{$comp->{deps}}] : [];
+            finish_composite($comp_target);
+        }
+    }
+
+    # A composite target whose prerequisites are all done: made, or (one of
+    # them failed) not remade, which fails the composites waiting for it.
+    sub finish_composite {
+        my ($comp_target) = @_;
+        my $comp = $pending_composite{$comp_target} or return;
+        return if @{$comp->{deps}};
+        delete $pending_composite{$comp_target};
+        my $sock = $comp->{master_socket};
+        $sock = undef unless $sock && defined fileno($sock);
+        if (my $code = $comp->{failed}) {
+            $in_progress{$comp_target} = "failed";
+            $failed_targets{$comp_target} = $code;
+            if ($sock) {
+                jm_not_remade($comp_target, $sock);
+                print $sock "JOB_COMPLETE $comp_target $code\n";
             }
+            check_child_completion($comp_target, $code);
+            fail_dependent_composite_targets($comp_target, $code);
+        } else {
+            vprint "All dependencies complete for composite target '$comp_target'\n";
+            $completed_targets{$comp_target} = 1;
+            $in_progress{$comp_target} = "done";
+            print $sock "JOB_COMPLETE $comp_target 0\n" if $sock;
         }
     }
 
@@ -16483,7 +16555,8 @@ sub run_job_master {
                     for my $single_dep (split /\s+/, $dep) {
                         next unless $single_dep =~ /\S/;
                         if (exists $failed_targets{$single_dep}) {
-                            print STDERR "Job '$target' FAILED: dependency '$single_dep' failed (exit $failed_targets{$single_dep})\n";
+                            print STDERR "Job '$target' FAILED: dependency '$single_dep' failed (exit $failed_targets{$single_dep})\n" if $ENV{SMAK_DEBUG};
+                            jm_not_remade($target);
                             $in_progress{$target} = "failed";
                             $failed_targets{$target} = $failed_targets{$single_dep};
                             splice(@job_queue, $i, 1);  # Remove from queue
@@ -16635,7 +16708,8 @@ sub run_job_master {
                             print STDERR "DEBUG dispatch:     has_failed_dependency returned: " . (defined $failed_dep ? "'$failed_dep'" : "undef") . "\n" if $ENV{SMAK_DEBUG};
                             if (defined $failed_dep) {
                                 # Dependency cannot be built - fail this job too
-                                print STDERR "Job '$target' FAILED: dependency '$single_dep' cannot be built (depends on failed target '$failed_dep')\n";
+                                print STDERR "Job '$target' FAILED: dependency '$single_dep' cannot be built (depends on failed target '$failed_dep')\n" if $ENV{SMAK_DEBUG};
+                                jm_not_remade($target);
                                 $in_progress{$target} = "failed";
                                 $failed_targets{$target} = $failed_targets{$failed_dep};
                                 splice(@job_queue, $i, 1);  # Remove from queue
@@ -16871,18 +16945,10 @@ sub run_job_master {
 
                         # Check composite targets
                         for my $comp_target (keys %pending_composite) {
-                            my $comp = $pending_composite{$comp_target};
+                            my $comp = $pending_composite{$comp_target} or next;   # finished meanwhile
                             $comp->{deps} = [grep { $_ ne $target } @{$comp->{deps}}];
 
-                            if (@{$comp->{deps}} == 0) {
-                                vprint "All dependencies complete for composite target '$comp_target' (built-in)\n";
-                                $completed_targets{$comp_target} = 1;
-                                $in_progress{$comp_target} = "done";
-                                if ($comp->{master_socket} && defined fileno($comp->{master_socket})) {
-                                    print {$comp->{master_socket}} "JOB_COMPLETE $comp_target 0\n";
-                                }
-                                delete $pending_composite{$comp_target};
-                            }
+                            finish_composite($comp_target);
                         }
 
                         # Notify master
@@ -16892,9 +16958,22 @@ sub run_job_master {
                         # Check if all work is done
                         check_and_send_idle("builtin success");
                     } else {
-                        # Failure
+                        # Failure: reported as make does; the build stops unless -k
                         $failed_targets{$target} = $builtin_exit;
                         $in_progress{$target} = "failed";
+                        $max_exit_code = $builtin_exit if $builtin_exit > $max_exit_code;
+                        print STDERR "$MKP: *** [" . job_err_target($peek_job) . "] Error $builtin_exit\n";
+                        if (!$stop_requested && note_job_failure()) {
+                            $stop_requested = 1;
+                            @job_queue = ();
+                            for my $comp_target (keys %pending_composite) {
+                                $in_progress{$comp_target} = "failed";
+                                $failed_targets{$comp_target} = $builtin_exit;
+                            }
+                            %pending_composite = ();
+                            print STDERR "$MKP: *** Waiting for unfinished jobs....\n" if keys %running_jobs;
+                            fail_all_child_relays($builtin_exit);
+                        }
                         fail_dependent_composite_targets($target, $builtin_exit);
                         print $master_socket "JOB_COMPLETE $target $builtin_exit\n" if $master_socket;
                         check_child_completion($target, $builtin_exit);
@@ -17776,26 +17855,18 @@ sub run_job_master {
 
                             # Check composite targets
                             for my $comp_target (keys %pending_composite) {
-                                my $comp = $pending_composite{$comp_target};
+                                my $comp = $pending_composite{$comp_target} or next;   # finished meanwhile
                                 $comp->{deps} = [grep { $_ ne $job->{target} } @{$comp->{deps}}];
 
-                                if (@{$comp->{deps}} == 0) {
-                                    vprint "All dependencies complete for composite target '$comp_target'\n";
-                                    $completed_targets{$comp_target} = 1;
-                                    $in_progress{$comp_target} = "done";
-                                    if ($comp->{master_socket} && defined fileno($comp->{master_socket})) {
-                                        print {$comp->{master_socket}} "JOB_COMPLETE $comp_target 0\n";
-                                    }
-                                    delete $pending_composite{$comp_target};
-                                }
+                                finish_composite($comp_target);
                             }
                         } else {
                             # Check if we should auto-retry this target
                             my $should_retry = 0;
                             my $retry_reason = "";
 
-                            print STDERR "DEBUG: Checking auto-retry for target '$job->{target}' (exit code $exit_code)\n";
-                            print STDERR "DEBUG: Auto-retry patterns: " . join(", ", @auto_retry_patterns) . "\n";
+                            print STDERR "DEBUG: Checking auto-retry for target '$job->{target}' (exit code $exit_code)\n" if $ENV{SMAK_DEBUG};
+                            print STDERR "DEBUG: Auto-retry patterns: " . join(", ", @auto_retry_patterns) . "\n" if $ENV{SMAK_DEBUG};
 
                             my $retry_count = $retry_counts{$job->{target}} || 0;
                             if ($job->{target} && $retry_count < $max_retries) {  # Check against max_retries
@@ -17982,23 +18053,16 @@ sub run_job_master {
                                     # make waits for the jobs still running before it stops
                                     print STDERR "$MKP: *** Waiting for unfinished jobs....\n" if grep { $_ ne $task_id } keys %running_jobs;
                                     fail_all_child_relays($exit_code);
+                                } elsif (!$stop_requested) {
+                                    # -k: the failure is reported and the build goes on
+                                    print STDERR "$MKP: *** [" . job_err_target($job) . "] Error $exit_code\n"
+                                    . delete_on_error($job->{target}, undef, $job->{pre_mtime});
                                 }
 
                                 # Check if this failed task is a dependency of any composite target
                                 # (skip if we're stopping - no need to cascade failures)
                                 if (!$stop_requested) {
-                                    for my $comp_target (keys %pending_composite) {
-                                        my $comp = $pending_composite{$comp_target};
-                                        # Check if this failed target is in the composite's dependencies
-                                        if (grep { $_ eq $job->{target} } @{$comp->{deps}}) {
-                                            print STDERR "Composite target '$comp_target' FAILED because dependency '$job->{target}' failed (exit code $exit_code)\n";
-                                            $in_progress{$comp_target} = "failed";
-                                            if ($comp->{master_socket} && defined fileno($comp->{master_socket})) {
-                                                print {$comp->{master_socket}} "JOB_COMPLETE $comp_target $exit_code\n";
-                                            }
-                                            delete $pending_composite{$comp_target};
-                                        }
-                                    }
+                                    fail_dependent_composite_targets($job->{target}, $exit_code);
                                 }
                             }
                         }
@@ -20463,20 +20527,12 @@ sub run_job_master {
 
                         # Check if any pending composite targets can now complete
                         for my $comp_target (keys %pending_composite) {
-                            my $comp = $pending_composite{$comp_target};
+                            my $comp = $pending_composite{$comp_target} or next;   # finished meanwhile
                             # Remove this completed target from pending deps
                             $comp->{deps} = [grep { $_ ne $job->{target} } @{$comp->{deps}}];
 
                             # If all dependencies done, complete the composite target
-                            if (@{$comp->{deps}} == 0) {
-                                vprint "All dependencies complete for composite target '$comp_target'\n";
-                                $completed_targets{$comp_target} = 1;
-                                $in_progress{$comp_target} = "done";
-                                if ($comp->{master_socket} && defined fileno($comp->{master_socket})) {
-                                    print {$comp->{master_socket}} "JOB_COMPLETE $comp_target 0\n";
-                                }
-                                delete $pending_composite{$comp_target};
-                            }
+                            finish_composite($comp_target);
                         }
                     } else {
                         # Check if we should auto-retry this target
@@ -20667,6 +20723,11 @@ sub run_job_master {
                                 # make waits for the jobs still running before it stops
                                 print STDERR "$MKP: *** Waiting for unfinished jobs....\n" if grep { $_ ne $task_id } keys %running_jobs;
                                 fail_all_child_relays($exit_code);
+                            } elsif (!$stop_requested) {
+                                # -k: the failure is reported and the build goes on
+                                print STDERR "$MKP: *** [" . job_err_target($job) . "] Error $exit_code\n"
+                                    . delete_on_error($job->{target}, undef, $job->{pre_mtime});
+                                fail_dependent_composite_targets($job->{target}, $exit_code);
                             }
                         }
                     }

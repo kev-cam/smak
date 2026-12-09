@@ -1511,6 +1511,15 @@ if (!$debug) {
                 $job_server_exit_code = $idle_exit if $idle_exit > $job_server_exit_code;
                 last;
             }
+            # A goal not made because a prerequisite failed (-k)
+            elsif ($response =~ /^NOT_REMADE (.+)$/) {
+                my $t = $1;
+                if ($Smak::keep_going && !$dry_run
+                    && grep { $_ eq $t } (@targets ? @targets : (get_default_target() // ()))) {
+                    STDOUT->flush();
+                    print STDERR "$Smak::MKP: Target '$t' not remade because of errors.\n";
+                }
+            }
             # Also handle other messages to prevent blocking
             elsif ($response =~ /^OUTPUT (.*)$/) {
                 print "$1\n";   # recipe output: -s only silences command echo

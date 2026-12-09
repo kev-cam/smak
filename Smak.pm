@@ -148,6 +148,9 @@ our %pattern_deps;
 our %pattern_order_only;  # Order-only prerequisites for pattern rules
 our %pattern_meta;        # per variant, aligned with %pattern_deps: "SEQ TERMINAL" (definition order; 1 for `%:: x`)
 our $pattern_seq = 0;
+our %grouped_siblings;   # "mf\ttarget" => [targets of its `a b &: ...` rule]
+our %grouped_done;       # made by a group's recipe this run
+our $second_expansion = 0;   # .SECONDEXPANSION: seen (rules after it)
 our @extra_makefiles;   # -f makefiles after the first: read after it
 our %pattern_cancelled;   # "key\tprereqs" => 1: `%.o: %.c` with no recipe (built-ins too)
 our $rule_terminal = 0;   # the rule line being read is a double-colon one
@@ -335,7 +338,7 @@ our %parsed_file_mtimes;  # Track [mtime, size] of all parsed makefiles for cach
 # Set when parsing ran $(info)/$(warning)/$(error): make prints those on
 # every run, so such a makefile is not cached (loading skips the parse).
 our $parse_side_effects = 0;
-our $CACHE_VERSION = 22;  # Increment to invalidate old caches (bumped: recipe line locations)
+our $CACHE_VERSION = 23;  # Increment to invalidate old caches (bumped: recipe line locations)
 
 # Control variables
 our $timeout = 5;  # Timeout for print command evaluation in seconds
@@ -2624,6 +2627,53 @@ sub make_file_function {
     $stop->("file: invalid file operation: $op");
 }
 
+# .SECONDEXPANSION: the kept prerequisite text of explicit rules is
+# expanded again, now that the makefile is read: with the target's own
+# variables, and $@, $<, $^, $+, $|, $* from the rules before it.
+sub apply_second_expansion {
+    for my $key (keys %fixed_deps) {
+        my $list = $fixed_deps{$key};
+        next unless grep { /^\x01SE\x01/ } @$list;
+        my (undef, $target) = split /\t/, $key, 2;
+        my (@new, @oo);
+        @oo = @{$fixed_order_only{$key} || []};
+        my $saved = apply_target_specific_vars($target);
+        for my $d (@$list) {
+            if ($d !~ /^\x01SE\x01(.*)$/s) { push @new, $d; next }
+            my $t = $1;
+            my %av = ('@' => $target, '<' => $new[0] // '',
+                      '^' => join(' ', do { my %u; grep { !$u{$_}++ } @new }),
+                      '+' => join(' ', @new),
+                      '|' => join(' ', do { my %u; grep { !$u{$_}++ } @oo }),
+                      '*' => $static_stem{$key} // '');
+            $t =~ s/\x00DOLLAR\x00([\@<^+|*])/$av{$1}/g;
+            $t =~ s/\x00DOLLAR\x00\(([\@<^+|*])\)/$av{$1}/g;
+            $t =~ s/\x00DOLLAR\x00\x00DOLLAR\x00/\x00KEEP\x00/g;
+            $t =~ s/\x00DOLLAR\x00([^({])/\$($1)/g;   # $b is $(b): one-letter name
+            $t =~ s/\x00DOLLAR\x00/\$/g;
+            $t =~ s/\x00KEEP\x00/\x00DOLLAR\x00/g;
+            $t = transform_make_vars($t);
+            while ($t =~ /\$MV\{([^}]+)\}/) {
+                my $var = $1;
+                my $val = mv_ref_value($var, 1);
+                $t =~ s/\$MV\{\Q$var\E\}/$val/;
+            }
+            $t = expand_vars($t) if $t =~ /\$[({]/;
+            my ($normal, $order) = ($t, '');
+            my $bar = toplevel_index($t, '|');
+            ($normal, $order) = (substr($t, 0, $bar), substr($t, $bar + 1)) if defined $bar;
+            my @n = glob_prereqs(grep { $_ ne '' } split_make_words($normal));
+            my @o = glob_prereqs(grep { $_ ne '' } split_make_words($order));
+            s/\x00DOLLAR\x00/\$/g for @n, @o;
+            push @new, @n;
+            push @oo, @o;
+        }
+        restore_target_specific_vars($saved);
+        $fixed_deps{$key} = \@new;
+        $fixed_order_only{$key} = \@oo if @oo;
+    }
+}
+
 sub make_numeric {
     my ($v, $what) = @_;
     my $bad = $v =~ /^\s*$/ ? 'empty value'
@@ -4093,6 +4143,8 @@ sub parse_makefile {
     %fixed_order_only = ();
     %pattern_order_only = ();
     %pattern_meta = ();
+    %grouped_siblings = ();
+    $second_expansion = 0;
     %pattern_cancelled = ();
     %pseudo_order_only = ();
     %multi_output_siblings = ();
@@ -4741,6 +4793,7 @@ sub parse_makefile {
             $save_current_rule->();
 
             my $targets_str = substr($line, 0, $colon_pos);
+            my $grouped = ($targets_str =~ s/\s*&\s*$//) ? 1 : 0;   # `a b &: x`: one recipe makes all
             my $deps_str = substr($line, $colon_pos + 1);
             $rule_terminal = ($deps_str =~ s/^:(?!=)//) ? 1 : 0;   # `target:: prereqs` (double-colon rule): not a prerequisite ':'
             # `target: prereqs ; recipe` - text after an unquoted ';' is the
@@ -4833,11 +4886,23 @@ sub parse_makefile {
             }
             @deps = glob_prereqs(grep { $_ ne '' } @deps);
             @order_only_deps = glob_prereqs(grep { $_ ne '' } @order_only_deps);
+            # $$ is a literal $ in names; after .SECONDEXPANSION: the
+            # prerequisites of an explicit rule are expanded again later
+            # (apply_second_expansion), so keep their text
+            $second_expansion = 1 if $targets_str =~ /(?:^|\s)\.SECONDEXPANSION(?:\s|$)/;
+            my $se_text;
+            if ($second_expansion && $deps_str =~ /\x00DOLLAR\x00/ && $targets_str !~ /%/) {
+                $se_text = $deps_str;
+                @deps = (); @order_only_deps = ();
+                $parse_side_effects = 1;   # not cached
+            }
+            s/\x00DOLLAR\x00/\$/g for @deps, @order_only_deps;
 
             # Handle multiple targets (e.g., "target1 target2: deps")
             # Make creates the same rule for each target
             my @targets = split /\s+/, $targets_str;
             @targets = grep { $_ ne '' } @targets;
+            s/\x00DOLLAR\x00/\$/g for @targets;
 
             # Handle .SUFFIXES: directive
             if ($targets_str eq '.SUFFIXES') {
@@ -4929,6 +4994,8 @@ sub parse_makefile {
                     } else {
                         $fixed_deps{$key} = [@deps];   # a copy: targets of one rule line must not share it
                     }
+                    $grouped_siblings{$key} = [@targets] if $grouped && @targets > 1;
+                    push @{$fixed_deps{$key}}, "\x01SE\x01$se_text" if defined $se_text;
                     # Store order-only prerequisites
                     if (@order_only_deps) {
                         if (exists $fixed_order_only{$key}) {
@@ -4970,7 +5037,8 @@ sub parse_makefile {
                 # .PHONY targets ARE valid default targets (matching GNU make behavior)
                 if (!defined $default_target && $type ne 'pseudo' && $type ne 'pattern') {
                     # Skip targets with unexpanded variables like $(VERBOSE).SILENT
-                    if ($target =~ /\$/) {
+                    # (a lone $ is a literal one, from $$)
+                    if ($target =~ /\$(?:MV\{|[({])/) {
                         warn "DEBUG: Skipping target with variable: '$target'\n" if $ENV{SMAK_DEBUG};
                         next;
                     }
@@ -5030,6 +5098,8 @@ sub parse_makefile {
         parse_included_makefile($extra);
         $makefile = $saved_makefile;
     }
+
+    apply_second_expansion() if $second_expansion;
 
     # Add built-in pattern rules for compilation if not already defined (like GNU make)
     # Multiple rules can now be defined for the same target pattern
@@ -5529,6 +5599,7 @@ sub parse_included_makefile {
             $save_current_rule->();
 
             my $targets_str = substr($line, 0, $colon_pos);
+            my $grouped = ($targets_str =~ s/\s*&\s*$//) ? 1 : 0;   # `a b &: x`: one recipe makes all
             my $deps_str = substr($line, $colon_pos + 1);
             $rule_terminal = ($deps_str =~ s/^:(?!=)//) ? 1 : 0;   # `target:: prereqs` (double-colon rule): not a prerequisite ':'
             # `target: prereqs ; recipe` - text after an unquoted ';' is the
@@ -5615,10 +5686,22 @@ sub parse_included_makefile {
             }
             @deps = glob_prereqs(grep { $_ ne '' } @deps);
             @order_only_deps = glob_prereqs(grep { $_ ne '' } @order_only_deps);
+            # $$ is a literal $ in names; after .SECONDEXPANSION: the
+            # prerequisites of an explicit rule are expanded again later
+            # (apply_second_expansion), so keep their text
+            $second_expansion = 1 if $targets_str =~ /(?:^|\s)\.SECONDEXPANSION(?:\s|$)/;
+            my $se_text;
+            if ($second_expansion && $deps_str =~ /\x00DOLLAR\x00/ && $targets_str !~ /%/) {
+                $se_text = $deps_str;
+                @deps = (); @order_only_deps = ();
+                $parse_side_effects = 1;   # not cached
+            }
+            s/\x00DOLLAR\x00/\$/g for @deps, @order_only_deps;
 
             # Handle multiple targets
             my @targets = split /\s+/, $targets_str;
             @targets = grep { $_ ne '' } @targets;
+            s/\x00DOLLAR\x00/\$/g for @targets;
 
             # Handle .SUFFIXES: directive in included files
             if ($targets_str eq '.SUFFIXES') {
@@ -5671,6 +5754,8 @@ sub parse_included_makefile {
                     } else {
                         $fixed_deps{$key} = [@deps];   # a copy: targets of one rule line must not share it
                     }
+                    $grouped_siblings{$key} = [@targets] if $grouped && @targets > 1;
+                    push @{$fixed_deps{$key}}, "\x01SE\x01$se_text" if defined $se_text;
                     # Store order-only prerequisites
                     if (@order_only_deps) {
                         if (exists $fixed_order_only{$key}) {
@@ -6110,6 +6195,7 @@ sub save_state_cache {
     _save_hash($fh, "pattern_deps", \%pattern_deps);
     _save_hash($fh, "pattern_order_only", \%pattern_order_only);
     _save_hash($fh, "pattern_meta", \%pattern_meta);
+    _save_hash($fh, "grouped_siblings", \%grouped_siblings);
     _save_hash($fh, "pattern_cancelled", \%pattern_cancelled);
     _save_hash($fh, "static_stem", \%static_stem);
     _save_hash($fh, "pseudo_rule", \%pseudo_rule);
@@ -8347,6 +8433,15 @@ sub build_target {
             exec_dir => $cwd,
             siblings => [@siblings],
         };
+    }
+
+    # Grouped targets: the group's recipe runs once, for the first of them
+    if ($rule && $rule =~ /\S/ && (my $g = $grouped_siblings{"$makefile\t$target"})) {
+        if ($grouped_done{"$makefile\t$target"}) {
+            $rule = '';
+        } else {
+            $grouped_done{"$makefile\t$_"} = 1 for @$g;
+        }
     }
 
     # Execute rule if it exists (submit_job is blocking, so no need to wait)
@@ -14612,6 +14707,16 @@ sub run_job_master {
         } elsif (exists $pseudo_deps{$key}) {
             @deps = @{$pseudo_deps{$key} || []};
             $rule = $pseudo_rule{$key} || '';
+        }
+
+        # Grouped targets: one queued with the group's recipe, the others wait for it
+        if ($rule && $rule =~ /\S/ && (my $g = $grouped_siblings{$key})) {
+            my ($first) = grep { $_ ne $target && (is_target_pending(target_with_prefix($_, $prefix))
+                                 || $completed_targets{target_with_prefix($_, $prefix)}) } @$g;
+            if (defined $first) {
+                @deps = ($first);
+                $rule = '';
+            }
         }
 
         # Track which pattern rule matched (for multi-output detection)

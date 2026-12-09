@@ -219,6 +219,21 @@ variables/MAKEFLAGS.
 - [x] An inline recipe `t:; echo a\` + `b` lost its backslash-newline (the
   shell got `echo a b`); a recipe line of just `@` ran an empty command
   (sh syntax error).
+- [x] `$$` in target and prerequisite names kept smak's internal marker
+  ("Invalid \0 character in pathname"); it is a literal `$` now.
+- [x] .SECONDEXPANSION was not implemented. Explicit rules after it: the
+  prerequisite text is expanded again once the makefile is read, with the
+  target's variables and $@ $< $^ $+ $| $* of the rules before it
+  (apply_second_expansion; such makefiles are not cached).
+- [ ] .SECONDEXPANSION: pattern and static pattern rules; expansion runs at
+  the end of the parse, not when the target is considered (order of
+  $(info) / $(eval) side effects differs); "prerequisites cannot be defined
+  in recipes".
+- [x] Grouped targets (`a b &: x ; recipe`) were not parsed (`b&` was a
+  target name). The recipe runs once for the group (sequential: the
+  others count as made; -j: the others wait for the queued one).
+- [ ] Grouped targets: a group is not remade when only another member is
+  missing; `&::`; pattern groups; "grouped targets must provide a recipe".
 - [ ] Errors in functions inside a recursive variable name the recipe line,
   not the line where the variable was defined (as make's *expanding_var).
 - [ ] Makefiles are not remade (features/reinvoke, the last dash-f case).

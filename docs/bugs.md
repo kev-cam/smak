@@ -256,6 +256,37 @@ variables/MAKEFLAGS.
   own N jobs); `MAKEFLAGS=-j8` in the environment is used by a top-level
   smak, not by a smak under a smak (which shares its job-master).
 
+### GNU make 4.4.1 test suite: what is left (490 failing at a6dda64, 2026-12-09)
+
+Run with /tmp/run-gmake-tests-on-smak.sh (make 4.4.1 tests/ against smak).
+Counts are failing checks per test group. Parked on 2026-12-09 to return to
+other work; none of these block current users.
+
+- [ ] Makefiles are not remade: an out-of-date included makefile is not
+  rebuilt and make is not restarted, and the related messages are missing
+  (features/include 21, features/reinvoke 9).
+- [ ] MAKEFLAGS (variables/MAKEFLAGS 29): -jN is not put into MAKEFLAGS;
+  flags set in MAKEFLAGS inside a makefile are not acted on.
+- [ ] -q (options/dash-q 10), and -t, -B, -i, -I/.INCLUDE_DIRS, -W, --eval,
+  --trace, --debug are accepted but ignored.
+- [ ] Pattern rules (features/patternrules 29), suffix rules
+  (features/suffixrules 15), implicit search (features/implicit_search 9);
+  only the C/C++ `%.o` built-ins exist.
+- [ ] Double-colon rules (features/double_colon 8): each `t::` rule should
+  run only when its own prerequisites are newer, with its own `$^`.
+- [ ] .SECONDEXPANSION timing (se_explicit 16, se_implicit 14, se_statpat 9):
+  explicit rules are expanded once at the end of parsing, not per target at
+  build time, so `$(info)`/`$(eval)` side effects come out in a different
+  order; static pattern rules get no second expansion.
+- [ ] `.EXTRA_PREREQS` (13), `.WAIT` (13), `.ONESHELL` (11), `private`
+  (variables/private 14).
+- [ ] Errors in functions inside a recursive variable name the recipe line,
+  not the line where the variable was defined (functions/word 8 and others).
+- [ ] -j: "Nothing to be done" missing when the recipe expands empty; output
+  of built-in rules printed out of order.
+- [ ] Grouped targets: `&::`, grouped pattern rules, remaking the group when
+  only another member is missing, the "must provide a recipe" error.
+
 ### GNU make features missing or different (found 2026-12-07, compared with GNU make 4.4.1)
 
 smak is meant to be a drop-in GNU make. Each of these was compared with
@@ -263,17 +294,17 @@ smak is meant to be a drop-in GNU make. Each of these was compared with
 
 - [ ] `undefine V` leaves V defined (`$(origin V)` says `file`).
 - [ ] `.ONESHELL:` is ignored: each recipe line runs in its own shell.
-- [ ] Grouped targets `a b &: ; cmd` run the recipe once per target.
+- [x] Grouped targets `a b &: ; cmd` run the recipe once per target.
 - [ ] `.EXTRA_PREREQS = e` is ignored.
 - [ ] Archive member targets `lib.a(m.o)` are not built (`ar` never runs).
-- [ ] `.SECONDEXPANSION:` is ignored: `all: $$(X)` keeps `$(X)` literally,
+- [x] `.SECONDEXPANSION:` is ignored: `all: $$(X)` keeps `$(X)` literally,
   so `$^` reaches the shell as `$(X)` and runs X as a command.
 - [ ] `target: private V = p` is not applied to the target at all.
-- [ ] `$(let ...)`, `$(intcmp ...)` and `$(file ...)` are unknown functions
+- [ ] `$(let ...)`, `$(intcmp ...)` are unknown functions ($(file) done 2026-12-09)
   (smak warns and expands them to nothing).
 - [ ] `$(error ...)` only warns; make stops there.
 - [ ] `$(flavor V)` says `recursive` for a simply expanded variable.
-- [ ] GNU make's own test suite (tests/ in the make 4.4.1 source, ~1000
+- [x] GNU make's own test suite (tests/ in the make 4.4.1 source, ~1000
   cases) has not been run against smak; it is the obvious conformance gate.
 
 ### Elmer FEM 26.2: interpreter configure gaps (now fall back to cmake)

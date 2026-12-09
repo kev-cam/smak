@@ -2549,6 +2549,20 @@ sub implicit_search {
             next if $recursions > 0 && $anything && !$term;
             $specific = 1 unless $anything;
             my @deps = @{$dl[$i] || []};
+            if (grep { /^\x01SE\x01/ } @deps) {
+                # .SECONDEXPANSION: % is the stem (first in each word), then
+                # expand; the results are prerequisites as they are
+                @deps = map {
+                    if (/^\x01SE\x01(.*)$/s) {
+                        my $t = join(' ', map { (my $w = $_) =~ s/%/$stem/; $w } split(/(\s+)/, $1));
+                        my ($n) = se_expand_text($t, {'@' => $target, '*' => $stem,
+                            '<' => $explicit->[0] // '', '+' => join(' ', @$explicit),
+                            '^' => join(' ', do { my %u; grep { !$u{$_}++ } @$explicit }),
+                            '|' => join(' ', @{$fixed_order_only{"$makefile\t$target"} || []})});
+                        map { "\x01=$_" } @$n;
+                    } else { $_ }
+                } @deps;
+            }
             next if !@deps && ($rules[$i] // '') eq '';
             next if $in_use->{"$pkey\t$i"};
             push @try, {pkey => $pkey, variant => $i, stem => $stem, deps => \@deps,
@@ -2565,7 +2579,8 @@ sub implicit_search {
             next if $intermed && $t->{term};
             my @out;
             for my $dep (@{$t->{deps}}) {
-                (my $d = $dep) =~ s/%/$t->{stem}/;
+                my $d = $dep;
+                $d =~ s/%/$t->{stem}/ unless $d =~ s/^\x01=//;
                 if ($d =~ /\$/) {   # $(srcdir)/%.c
                     $d = expand_vars($d);
                     $d =~ s/\$MV\{([^}]+)\}/$MV{$1} \/\/ ''/ge;
@@ -2631,6 +2646,32 @@ sub make_file_function {
 # .SECONDEXPANSION: the kept prerequisite text of explicit rules is
 # expanded again, now that the makefile is read: with the target's own
 # variables, and $@, $<, $^, $+, $|, $* from the rules before it.
+# Expand second-expansion text: automatic variables from %$av, then the
+# makefile's variables and functions. Returns ([prereqs], [order-only]).
+sub se_expand_text {
+    my ($t, $av) = @_;
+    $t =~ s/\x00DOLLAR\x00([\@<^+|*])/$av->{$1} \/\/ ''/ge;
+    $t =~ s/\x00DOLLAR\x00\(([\@<^+|*])\)/$av->{$1} \/\/ ''/ge;
+    $t =~ s/\x00DOLLAR\x00\x00DOLLAR\x00/\x00KEEP\x00/g;
+    $t =~ s/\x00DOLLAR\x00([^({])/\$($1)/g;   # $b is $(b): one-letter name
+    $t =~ s/\x00DOLLAR\x00/\$/g;
+    $t =~ s/\x00KEEP\x00/\x00DOLLAR\x00/g;
+    $t = transform_make_vars($t);
+    while ($t =~ /\$MV\{([^}]+)\}/) {
+        my $var = $1;
+        my $val = mv_ref_value($var, 1);
+        $t =~ s/\$MV\{\Q$var\E\}/$val/;
+    }
+    $t = expand_vars($t) if $t =~ /\$[({]/;
+    my ($normal, $order) = ($t, '');
+    my $bar = toplevel_index($t, '|');
+    ($normal, $order) = (substr($t, 0, $bar), substr($t, $bar + 1)) if defined $bar;
+    my @n = glob_prereqs(grep { $_ ne '' } split_make_words($normal));
+    my @o = glob_prereqs(grep { $_ ne '' } split_make_words($order));
+    s/\x00DOLLAR\x00/\$/g for @n, @o;
+    return (\@n, \@o);
+}
+
 sub apply_second_expansion {
     for my $key (@se_key_order) {
         my $list = $fixed_deps{$key} or next;
@@ -2642,30 +2683,12 @@ sub apply_second_expansion {
         for my $d (@$list) {
             if ($d !~ /^\x01SE\x01(.*)$/s) { push @new, $d; next }
             my $t = $1;
-            my %av = ('@' => $target, '<' => $new[0] // '',
+            my ($n, $o) = se_expand_text($t, {'@' => $target, '<' => $new[0] // '',
                       '^' => join(' ', do { my %u; grep { !$u{$_}++ } @new }),
                       '+' => join(' ', @new),
                       '|' => join(' ', do { my %u; grep { !$u{$_}++ } @oo }),
-                      '*' => $static_stem{$key} // '');
-            $t =~ s/\x00DOLLAR\x00([\@<^+|*])/$av{$1}/g;
-            $t =~ s/\x00DOLLAR\x00\(([\@<^+|*])\)/$av{$1}/g;
-            $t =~ s/\x00DOLLAR\x00\x00DOLLAR\x00/\x00KEEP\x00/g;
-            $t =~ s/\x00DOLLAR\x00([^({])/\$($1)/g;   # $b is $(b): one-letter name
-            $t =~ s/\x00DOLLAR\x00/\$/g;
-            $t =~ s/\x00KEEP\x00/\x00DOLLAR\x00/g;
-            $t = transform_make_vars($t);
-            while ($t =~ /\$MV\{([^}]+)\}/) {
-                my $var = $1;
-                my $val = mv_ref_value($var, 1);
-                $t =~ s/\$MV\{\Q$var\E\}/$val/;
-            }
-            $t = expand_vars($t) if $t =~ /\$[({]/;
-            my ($normal, $order) = ($t, '');
-            my $bar = toplevel_index($t, '|');
-            ($normal, $order) = (substr($t, 0, $bar), substr($t, $bar + 1)) if defined $bar;
-            my @n = glob_prereqs(grep { $_ ne '' } split_make_words($normal));
-            my @o = glob_prereqs(grep { $_ ne '' } split_make_words($order));
-            s/\x00DOLLAR\x00/\$/g for @n, @o;
+                      '*' => $static_stem{$key} // ''});
+            my @n = @$n; my @o = @$o;
             push @new, @n;
             push @oo, @o;
         }
@@ -3876,7 +3899,7 @@ sub handle_define {
 sub glob_prereqs {
     my @out;
     for my $w (@_) {
-        if ($w =~ /[*?\[]/ && $w !~ /[%\$]/) {
+        if ($w =~ /[*?\[]/ && $w !~ /[%\$\x00]/) {
             require File::Glob;
             my @g = File::Glob::bsd_glob($w);
             if (@g) {
@@ -4901,12 +4924,17 @@ sub parse_makefile {
             # (apply_second_expansion), so keep their text
             $second_expansion = 1 if $targets_str =~ /(?:^|\s)\.SECONDEXPANSION(?:\s|$)/;
             my $se_text;
-            if ($second_expansion && $deps_str =~ /\x00DOLLAR\x00/ && $targets_str !~ /%/) {
-                $se_text = $deps_str;
-                @deps = (); @order_only_deps = ();
+            if ($second_expansion && $deps_str =~ /\x00DOLLAR\x00/) {
                 $parse_side_effects = 1;   # not cached
+                if ($targets_str =~ /%/) {
+                    # a pattern rule's: expanded when the rule is tried
+                    @deps = ("\x01SE\x01$deps_str"); @order_only_deps = ();
+                } else {
+                    $se_text = $deps_str;
+                    @deps = (); @order_only_deps = ();
+                }
             }
-            s/\x00DOLLAR\x00/\$/g for @deps, @order_only_deps;
+            s/\x00DOLLAR\x00/\$/g for grep { !/^\x01SE\x01/ } @deps, @order_only_deps;
 
             # Handle multiple targets (e.g., "target1 target2: deps")
             # Make creates the same rule for each target
@@ -5709,12 +5737,17 @@ sub parse_included_makefile {
             # (apply_second_expansion), so keep their text
             $second_expansion = 1 if $targets_str =~ /(?:^|\s)\.SECONDEXPANSION(?:\s|$)/;
             my $se_text;
-            if ($second_expansion && $deps_str =~ /\x00DOLLAR\x00/ && $targets_str !~ /%/) {
-                $se_text = $deps_str;
-                @deps = (); @order_only_deps = ();
+            if ($second_expansion && $deps_str =~ /\x00DOLLAR\x00/) {
                 $parse_side_effects = 1;   # not cached
+                if ($targets_str =~ /%/) {
+                    # a pattern rule's: expanded when the rule is tried
+                    @deps = ("\x01SE\x01$deps_str"); @order_only_deps = ();
+                } else {
+                    $se_text = $deps_str;
+                    @deps = (); @order_only_deps = ();
+                }
             }
-            s/\x00DOLLAR\x00/\$/g for @deps, @order_only_deps;
+            s/\x00DOLLAR\x00/\$/g for grep { !/^\x01SE\x01/ } @deps, @order_only_deps;
 
             # Handle multiple targets
             my @targets = split /\s+/, $targets_str;

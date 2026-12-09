@@ -225,7 +225,9 @@ variables/MAKEFLAGS.
   prerequisite text is expanded again once the makefile is read, with the
   target's variables and $@ $< $^ $+ $| $* of the rules before it
   (apply_second_expansion; such makefiles are not cached).
-- [ ] .SECONDEXPANSION: pattern and static pattern rules; expansion runs at
+- [x] .SECONDEXPANSION in pattern rules: the text is expanded when the rule is
+  tried, % as the stem, with $@ $* and the target's explicit $< $^ $+ $|.
+- [ ] .SECONDEXPANSION: static pattern rules; for explicit rules expansion runs at
   the end of the parse, not when the target is considered (order of
   $(info) / $(eval) side effects differs); "prerequisites cannot be defined
   in recipes".

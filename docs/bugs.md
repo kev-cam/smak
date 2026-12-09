@@ -181,6 +181,11 @@ variables/MAKEFLAGS.
   assumed it existed). A recipe line the job-master runs itself (`false`,
   `echo`) that fails is reported and stops the build (it was silent and
   the build went on).
+- [x] **Persistent smak: one failed build stopped all later ones.** The
+  job-master's stop flag (set when a recipe fails without -k) was never
+  cleared, so in `smak -cli` every build after a failure "failed" at once
+  without running. A new build (and `reset`) clears it, with the exit
+  status and fail-fast count (test_cli_after_failure).
 - [ ] Under -j, the error for a failing line the job-master runs itself can
   come before that line's echo: the echo goes through the client (OUTPUT),
   the error straight to stderr.

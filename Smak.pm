@@ -18472,6 +18472,11 @@ sub run_job_master {
                         $jobs_submitted = 1;  # This is the first job of a new build
                         $jobs_completed = 0;
                         $idle_sent = 0;
+                        # a failure stopped the last build, not this one
+                        $stop_requested = 0;
+                        $max_exit_code = 0;
+                        $failed_job_count = 0;
+                        %pending_composite = ();
                         print STDERR "DEBUG: Reset ALL build state for new build\n" if $ENV{SMAK_DEBUG};
                     }
 
@@ -18803,6 +18808,9 @@ sub run_job_master {
                     %retry_counts = ();
                     @job_queue = ();
                     %stale_targets_cache = ();
+                    $stop_requested = 0;
+                    $max_exit_code = 0;
+                    $failed_job_count = 0;
                     print STDERR "Build state cleared: all targets will be re-evaluated\n";
                     print $master_socket "Build state reset. All targets will be re-evaluated on next build.\n";
 

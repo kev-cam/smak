@@ -146,6 +146,10 @@ our %fixed_order_only;  # Order-only prerequisites (after |) - don't affect rebu
 our %pattern_rule;
 our %pattern_deps;
 our %pattern_order_only;  # Order-only prerequisites for pattern rules
+our %pattern_meta;        # per variant, aligned with %pattern_deps: "SEQ TERMINAL" (definition order; 1 for `%:: x`)
+our $pattern_seq = 0;
+our %pattern_cancelled;   # "key\tprereqs" => 1: `%.o: %.c` with no recipe (built-ins too)
+our $rule_terminal = 0;   # the rule line being read is a double-colon one
 our %pseudo_rule;
 our %pseudo_deps;
 our %pseudo_order_only;  # Order-only prerequisites for pseudo rules
@@ -330,7 +334,7 @@ our %parsed_file_mtimes;  # Track [mtime, size] of all parsed makefiles for cach
 # Set when parsing ran $(info)/$(warning)/$(error): make prints those on
 # every run, so such a makefile is not cached (loading skips the parse).
 our $parse_side_effects = 0;
-our $CACHE_VERSION = 20;  # Increment to invalidate old caches (bumped: recipe line locations)
+our $CACHE_VERSION = 22;  # Increment to invalidate old caches (bumped: recipe line locations)
 
 # Control variables
 our $timeout = 5;  # Timeout for print command evaluation in seconds
@@ -2444,6 +2448,146 @@ sub classify_target {
 # a0.d -> a0.d.o -> a0.d.o.o ...)
 our %active_pattern_chain;
 
+# The recipe of the pattern rule just read (its prerequisites were pushed
+# as the last variant of $key when the rule line was read). Keeps
+# %pattern_rule aligned with %pattern_deps. As GNU make: a pattern rule with
+# no recipe cancels the rule with the same target and prerequisites; one
+# with a recipe replaces it.
+sub store_pattern_recipe {
+    my ($key, $recipe) = @_;
+    my $d = $pattern_deps{$key} or return;
+    return unless @$d;
+    my $r = $pattern_rule{$key} //= [];
+    my $o = $pattern_order_only{$key} //= [];
+    my $m = $pattern_meta{$key} //= [];
+    my $last = $#$d;
+    my $sig = join("\0", @{$d->[$last] || []});
+    for (my $i = $last - 1; $i >= 0; $i--) {
+        next unless join("\0", @{$d->[$i] || []}) eq $sig;
+        splice(@$_, $i, 1) for grep { @$_ > $i } $d, $r, $o, $m;
+        $last--;
+    }
+    if (defined $recipe && $recipe ne '') {   # `%.x: ;` has an (empty) recipe
+        $r->[$last] = $recipe;
+    } else {
+        $pattern_cancelled{"$key\t$sig"} = 1;
+        splice(@$_, $last, 1) for grep { @$_ > $last } $d, $r, $o, $m;
+    }
+    $r->[$#$d] //= '' if @$d;   # no holes
+    $#$r = $#$d;
+}
+
+# Files named as prerequisites of explicit rules (for the compatibility pass
+# of implicit_search).
+our ($_mentioned_sig, %_mentioned) = ('');
+sub mentioned_as_prereq {
+    my ($f) = @_;
+    my $sig = scalar(keys %fixed_deps) . '/' . scalar(keys %pseudo_deps) . "/$makefile";
+    if ($sig ne $_mentioned_sig) {
+        %_mentioned = ();
+        for my $h (\%fixed_deps, \%pseudo_deps) {
+            $_mentioned{$_} = 1 for map { @{$_ || []} } values %$h;
+        }
+        $_mentioned_sig = $sig;
+    }
+    return $_mentioned{$f};
+}
+
+# The recipe of .DEFAULT: make uses it for a file that no rule makes
+sub default_recipe {
+    for my $h (\%fixed_rule, \%pseudo_rule) {
+        my $r = $h->{"$makefile\t.DEFAULT"};
+        return $r if defined $r && $r =~ /\S/;
+    }
+    return undef;
+}
+
+sub is_explicit_target {
+    my ($f) = @_;
+    my $k = "$makefile\t$f";
+    return exists $fixed_deps{$k} || exists $fixed_rule{$k} || exists $pseudo_deps{$k};
+}
+
+# GNU make's implicit rule search (implicit.c pattern_search): which pattern
+# rule makes $target. The rules that match are tried shortest stem first,
+# then in the order they were defined; a match-anything rule (`%: ...`) only
+# if no specific one matches, and never for a file a chain needs unless it
+# is terminal (`%:: ...`). A rule applies if each prerequisite exists, ought
+# to exist (is a target, or an explicit prerequisite of $target), is found
+# through VPATH, or -- on a second pass, not for terminal rules -- can be
+# made by such a rule in turn. Then, a pass where a prerequisite named on
+# any explicit rule will do. Returns {pkey, variant, stem, deps} or undef.
+sub implicit_search {
+    my ($target, $explicit, $recursions, $compat, $in_use, $dir) = @_;
+    $explicit ||= []; $recursions ||= 0; $in_use ||= {};
+    use Cwd 'getcwd';
+    $dir //= getcwd();
+    my $exists = sub { my $f = shift; -e ($f =~ m{^/} ? $f : "$dir/$f") };
+    return undef if $recursions > 8;
+    my (@try, $specific);
+    for my $pkey (keys %pattern_rule) {
+        next unless $pkey =~ /^[^\t]+\t(.+)$/;
+        my $pattern = $1;
+        next unless $pattern =~ /%/;
+        (my $re = quotemeta($pattern)) =~ s/\\%/(.*)/;
+        next unless $target =~ /^$re$/s;
+        my $stem = $1;
+        my $anything = $pattern eq '%';
+        my $rules = $pattern_rule{$pkey};
+        my @rules = ref($rules) eq 'ARRAY' ? @$rules : ($rules);
+        my $dl = $pattern_deps{$pkey} || [];
+        my @dl = (@$dl && ref($dl->[0]) ne 'ARRAY') ? ($dl) : @$dl;
+        for my $i (0 .. $#rules) {
+            my ($seq, $term) = split ' ', ($pattern_meta{$pkey}[$i] // ''), 2;
+            $seq = 1e9 + $i unless defined $seq && $seq ne '';   # built-in rules come last
+            $term ||= 0;
+            next if $recursions > 0 && $anything && !$term;
+            $specific = 1 unless $anything;
+            my @deps = @{$dl[$i] || []};
+            next if !@deps && ($rules[$i] // '') eq '';
+            next if $in_use->{"$pkey\t$i"};
+            push @try, {pkey => $pkey, variant => $i, stem => $stem, deps => \@deps,
+                        seq => $seq, term => $term, anything => $anything};
+        }
+    }
+    return undef unless @try;
+    @try = sort { length($a->{stem}) <=> length($b->{stem}) || $a->{seq} <=> $b->{seq} } @try;
+    @try = grep { $_->{term} || !$_->{anything} } @try if $specific;
+    my %expl = map { $_ => 1 } @$explicit;
+    my $found_compat = 0;
+    for my $intermed (0, 1) {
+        RULE: for my $t (@try) {
+            next if $intermed && $t->{term};
+            my @out;
+            for my $dep (@{$t->{deps}}) {
+                (my $d = $dep) =~ s/%/$t->{stem}/;
+                if ($d =~ /\$/) {   # $(srcdir)/%.c
+                    $d = expand_vars($d);
+                    $d =~ s/\$MV\{([^}]+)\}/$MV{$1} \/\/ ''/ge;
+                }
+                push @out, $d;
+                next if $expl{$d} || is_explicit_target($d);
+                next if $exists->($d);
+                if (mentioned_as_prereq($d)) {
+                    next if $compat;
+                    $found_compat = 1;
+                }
+                my $v = resolve_vpath($d, $dir);
+                next if defined $v && $v ne $d && $exists->($v);
+                if ($intermed) {
+                    local $in_use->{"$t->{pkey}\t$t->{variant}"} = 1;
+                    next if implicit_search($d, [], $recursions + 1, $compat, $in_use, $dir);
+                }
+                next RULE;
+            }
+            return {pkey => $t->{pkey}, variant => $t->{variant}, stem => $t->{stem}, deps => \@out};
+        }
+    }
+    return implicit_search($target, $explicit, $recursions, 1, $in_use, $dir)
+        if $found_compat && !$compat && $recursions == 0;
+    return undef;
+}
+
 sub find_matching_patterns {
     my ($target) = @_;
     my @matches;
@@ -2473,6 +2617,7 @@ sub find_matching_patterns {
 sub goal_has_rule {
     my ($target) = @_;
     return 1 if -e $target;
+    return 1 if defined default_recipe();
     my $key = "$makefile\t$target";
     for my $h (\%fixed_deps, \%fixed_rule, \%pseudo_deps, \%pseudo_rule) {
         return 1 if exists $h->{$key};
@@ -2490,7 +2635,7 @@ sub goal_has_rule {
             return 1 if $expanded eq $target;
         }
     }
-    return 1 if find_matching_patterns($target);
+    return 1 if implicit_search($target);
     return 1 if can_build_from_suffix_rule($target, $makefile);
     # Built-in implicit rules: X.o from X.{c,cc,cpp,C,cxx,c++}; X from X.c etc.
     my $base = $target =~ /^(.+)\.o$/ ? $1 : $target;
@@ -2567,13 +2712,18 @@ sub apply_target_specific_vars {
     my $key = "$makefile\t$target";
     # Pattern-specific values (`%-release : DEBUGFLAGS :=`, zstd) come
     # first, then the target's own, as in GNU make.
-    my @mods;
+    # Several patterns: longer stems first, so the more specific one wins;
+    # then in the order they were defined.
+    my (@mods, @pm);
     for my $pkey (grep { /%/ } keys %target_specific_vars) {
         my ($mf, $pat) = split /\t/, $pkey, 2;
         next unless $mf eq $makefile && defined $pat;
         my $re = join('(.*)', map { quotemeta } split(/%/, $pat, 2));
-        push @mods, @{$target_specific_vars{$pkey}} if $target =~ /^$re$/s;
+        next unless $target =~ /^$re$/s;
+        my $len = length($1 // '');
+        push @pm, map { [$len, $_->{seq} // 0, $_] } @{$target_specific_vars{$pkey}};
     }
+    push @mods, map { $_->[2] } sort { $b->[0] <=> $a->[0] || $a->[1] <=> $b->[1] } @pm;
     push @mods, @{$target_specific_vars{$key}} if exists $target_specific_vars{$key};
     return \%saved unless @mods;
     # Already in effect (the queue and the recipe path both apply them, and
@@ -3882,6 +4032,8 @@ sub parse_makefile {
     # re-parse in the same process) leaves entries that the parse appends to
     %fixed_order_only = ();
     %pattern_order_only = ();
+    %pattern_meta = ();
+    %pattern_cancelled = ();
     %pseudo_order_only = ();
     %multi_output_siblings = ();
     %target_specific_vars = ();
@@ -4067,13 +4219,7 @@ sub parse_makefile {
                 # Pattern rules can have multiple variants (e.g., %.o from %.c, %.cc, %.cpp)
                 # Store each variant as a separate entry in the arrays
                 # Only add if the rule has commands
-                if ($current_rule && $current_rule =~ /\S/) {
-                    # Initialize arrays if this is the first pattern rule for this target
-                    $pattern_rule{$key} = [] unless exists $pattern_rule{$key};
-                    # Append this rule variant
-                    push @{$pattern_rule{$key}}, $current_rule;
-                    warn "DEBUG: Added pattern rule variant for $key (now have " . scalar(@{$pattern_rule{$key}}) . " variants)\n" if $ENV{SMAK_DEBUG};
-                }
+                store_pattern_recipe($key, $current_rule);
             } elsif ($type eq 'pseudo') {
                 if (!exists $pseudo_rule{$key} || !defined $pseudo_rule{$key} || $pseudo_rule{$key} !~ /\S/) {
                     $pseudo_rule{$key} = $current_rule;
@@ -4534,7 +4680,7 @@ sub parse_makefile {
 
             my $targets_str = substr($line, 0, $colon_pos);
             my $deps_str = substr($line, $colon_pos + 1);
-            $deps_str =~ s/^:(?!=)//;   # `target:: prereqs` (double-colon rule): not a prerequisite ':'
+            $rule_terminal = ($deps_str =~ s/^:(?!=)//) ? 1 : 0;   # `target:: prereqs` (double-colon rule): not a prerequisite ':'
             # `target: prereqs ; recipe` - text after an unquoted ';' is the
             # first recipe line (not for target-specific variable assignments).
             my $inline_recipe;
@@ -4572,7 +4718,7 @@ sub parse_makefile {
                 my @targets = split /\s+/, $targets_str;
                 for my $target (grep { $_ ne '' } @targets) {
                     my $tsv_key = "$makefile\t$target";
-                    push @{$target_specific_vars{$tsv_key}}, { %$tsv };
+                    push @{$target_specific_vars{$tsv_key}}, { %$tsv, seq => ++$pattern_seq };
                     warn "DEBUG: Target-specific variable: $target: $tsv_var $tsv_op $tsv_value\n" if $ENV{SMAK_DEBUG};
                 }
                 next;
@@ -4739,6 +4885,7 @@ sub parse_makefile {
                     # Append this variant's dependencies
                     push @{$pattern_deps{$key}}, [@deps];
                     push @{$pattern_order_only{$key}}, [@order_only_deps];
+                    push @{$pattern_meta{$key}}, (++$pattern_seq) . " $rule_terminal";
                     warn "DEBUG: Added pattern deps variant for $key (now have " . scalar(@{$pattern_deps{$key}}) . " variants)\n" if $ENV{SMAK_DEBUG};
                 } elsif ($type eq 'pseudo') {
                     # Append dependencies if target already exists (like gmake)
@@ -4826,13 +4973,17 @@ sub parse_makefile {
             {dep => "%.C",   command => "\$(CXX) \$(CXXFLAGS) \$(CPPFLAGS) \$(TARGET_ARCH) -c -o \$@ \$<"},
         );
 
-        # Only add built-in rules if no user-defined rules exist for this pattern
-        unless (exists $pattern_rule{$key}) {
-            $pattern_rule{$key} = [];
-            $pattern_deps{$key} = [];
-            $pattern_order_only{$key} = [];
+        # After the makefile's own rules (make tries those first); not
+        # with -r, not one the makefile cancelled or defined itself
+        unless ($switch{r}) {
+            $pattern_rule{$key} //= [];
+            $pattern_deps{$key} //= [];
+            $pattern_order_only{$key} //= [];
+            my %have = map { join("\0", @$_) => 1 } grep { ref($_) eq 'ARRAY' } @{$pattern_deps{$key}};
 
             for my $variant (@builtin_variants) {
+                next if $have{$variant->{dep}} || $pattern_cancelled{"$key\t$variant->{dep}"};
+                $#{$pattern_rule{$key}} = $#{$pattern_deps{$key}};   # aligned
                 my $command = transform_make_vars($variant->{command});
                 push @{$pattern_rule{$key}}, $command;
                 push @{$pattern_deps{$key}}, [$variant->{dep}];
@@ -4938,13 +5089,7 @@ sub parse_included_makefile {
             } elsif ($type eq 'pattern') {
                 # Pattern rules can have multiple variants (e.g., %.o from %.c, %.cc, %.cpp)
                 # Only add if the rule has commands
-                if ($current_rule && $current_rule =~ /\S/) {
-                    # Initialize arrays if this is the first pattern rule for this target
-                    $pattern_rule{$key} = [] unless exists $pattern_rule{$key};
-                    # Append this rule variant
-                    push @{$pattern_rule{$key}}, $current_rule;
-                    warn "DEBUG: Added pattern rule variant for $key in included file (now have " . scalar(@{$pattern_rule{$key}}) . " variants)\n" if $ENV{SMAK_DEBUG};
-                }
+                store_pattern_recipe($key, $current_rule);
             } elsif ($type eq 'pseudo') {
                 if (!exists $pseudo_rule{$key} || !defined $pseudo_rule{$key} || $pseudo_rule{$key} !~ /\S/) {
                     $pseudo_rule{$key} = $current_rule;
@@ -5311,7 +5456,7 @@ sub parse_included_makefile {
 
             my $targets_str = substr($line, 0, $colon_pos);
             my $deps_str = substr($line, $colon_pos + 1);
-            $deps_str =~ s/^:(?!=)//;   # `target:: prereqs` (double-colon rule): not a prerequisite ':'
+            $rule_terminal = ($deps_str =~ s/^:(?!=)//) ? 1 : 0;   # `target:: prereqs` (double-colon rule): not a prerequisite ':'
             # `target: prereqs ; recipe` - text after an unquoted ';' is the
             # first recipe line (not for target-specific variable assignments).
             my $inline_recipe;
@@ -5344,7 +5489,7 @@ sub parse_included_makefile {
                 my @targets = split /\s+/, $targets_str;
                 for my $target (grep { $_ ne '' } @targets) {
                     my $tsv_key = "$key_makefile\t$target";
-                    push @{$target_specific_vars{$tsv_key}}, { %$tsv };
+                    push @{$target_specific_vars{$tsv_key}}, { %$tsv, seq => ++$pattern_seq };
                     warn "DEBUG: Target-specific variable (include): $target: $tsv_var $tsv_op $tsv_value\n" if $ENV{SMAK_DEBUG};
                 }
                 next;
@@ -5469,6 +5614,7 @@ sub parse_included_makefile {
                     # Append this variant's dependencies
                     push @{$pattern_deps{$key}}, [@deps];
                     push @{$pattern_order_only{$key}}, [@order_only_deps];
+                    push @{$pattern_meta{$key}}, (++$pattern_seq) . " $rule_terminal";
                     warn "DEBUG: Added pattern deps variant for $key in included file (now have " . scalar(@{$pattern_deps{$key}}) . " variants)\n" if $ENV{SMAK_DEBUG};
                 } elsif ($type eq 'pseudo') {
                     if (exists $pseudo_deps{$key}) {
@@ -5792,7 +5938,7 @@ sub load_learned_orderings {
 # change must not reuse rules parsed by an older smak.  CACHE_VERSION is kept
 # for deliberate format bumps; the module mtimes/sizes catch everything else.
 sub cache_signature {
-    my @sig = ($CACHE_VERSION);
+    my @sig = ($CACHE_VERSION, $switch{r} ? 'r' : '');   # -r: no built-in rules
     my $dir = dirname(__FILE__);
     for my $m (qw(Smak.pm SmakCMake.pm SmakCMakeInterp.pm)) {
         my @st = stat("$dir/$m");
@@ -5889,6 +6035,8 @@ sub save_state_cache {
     _save_hash($fh, "pattern_rule", \%pattern_rule);
     _save_hash($fh, "pattern_deps", \%pattern_deps);
     _save_hash($fh, "pattern_order_only", \%pattern_order_only);
+    _save_hash($fh, "pattern_meta", \%pattern_meta);
+    _save_hash($fh, "pattern_cancelled", \%pattern_cancelled);
     _save_hash($fh, "static_stem", \%static_stem);
     _save_hash($fh, "pseudo_rule", \%pseudo_rule);
     _save_hash($fh, "pseudo_deps", \%pseudo_deps);
@@ -5928,7 +6076,8 @@ sub save_state_cache {
             print $fh "        { var => " . _quote_string($mod->{var})
                      . ", op => " . _quote_string($mod->{op})
                      . ", value => " . _quote_string($mod->{value})
-                     . join('', map { $mod->{$_} ? ", $_ => 1" : '' } qw(export override private)) . " },\n";
+                     . join('', map { $mod->{$_} ? ", $_ => 1" : '' } qw(export override private))
+                     . ($mod->{seq} ? ", seq => " . ($mod->{seq} + 0) : '') . " },\n";
         }
         print $fh "    ],\n";
     }
@@ -7620,106 +7769,19 @@ sub build_target {
             # If still no rule found, try pattern rules
             # This ensures built-in pattern rules are only used as a fallback
             if (!$rule || $rule !~ /\S/) {
-                PATTERN_SEARCH: for my $match (find_matching_patterns($target)) {
-                    my ($pkey, $match_stem) = @$match;
-                    {
-                            $stem = $match_stem;  # Save stem for $* expansion
-
-                            # Pattern rules can now have multiple variants
-                            # Try each variant and use the first one whose prerequisites exist
-                            my $rules_ref = $pattern_rule{$pkey};
-                            my $deps_ref = $pattern_deps{$pkey};
-
-                            warn "DEBUG: Trying pattern $pkey, rules_ref type=" . ref($rules_ref) . "\n" if $ENV{SMAK_DEBUG};
-
-                            # Handle both old single-rule format and new array format
-                            my @rules = ref($rules_ref) eq 'ARRAY' ? @$rules_ref : ($rules_ref);
-                            my @deps_list = ref($deps_ref->[0]) eq 'ARRAY' ? @$deps_ref : ([$deps_ref]);
-
-                            warn "DEBUG: Have " . scalar(@rules) . " rule variants to try\n" if $ENV{SMAK_DEBUG};
-
-                            # Try to find a variant whose source file exists
-                            # If none exist, fall back to first variant (like GNU make)
-                            my $best_variant = 0;  # Default to first variant
-
-                            for (my $i = 0; $i < @rules; $i++) {
-                                my @variant_deps = @{$deps_list[$i] || []};
-
-                                # Expand % in dependencies with the stem
-                                my @expanded_deps = map { my $d = $_; $d =~ s/%/$stem/g; $d } @variant_deps;
-
-                                # Resolve dependencies through vpath
-                                use Cwd 'getcwd';
-                                my $cwd = getcwd();
-                                @expanded_deps = map { resolve_vpath($_, $cwd) } @expanded_deps;
-
-                                warn "DEBUG: Variant $i deps: @expanded_deps\n" if $ENV{SMAK_DEBUG};
-
-                                # Check if all prerequisites exist
-                                my $all_prereqs_ok = 1;
-                                for my $prereq (@expanded_deps) {
-                                    my $prereq_path = $prereq =~ m{^/} ? $prereq : "$cwd/$prereq";
-                                    warn "DEBUG:   Checking prereq $prereq_path: " . (-e $prereq_path ? "exists" : "missing") . "\n" if $ENV{SMAK_DEBUG};
-                                    unless (-e $prereq_path) {
-                                        $all_prereqs_ok = 0;
-                                        last;
-                                    }
-                                }
-
-                                if ($all_prereqs_ok) {
-                                    # Found a variant whose prerequisites all exist - use it
-                                    $best_variant = $i;
-                                    warn "DEBUG: Found existing prerequisites for variant $i\n" if $ENV{SMAK_DEBUG};
-                                    last;
-                                }
-                            }
-
-                            # Second pass: if no variant's prereqs all exist, check which
-                            # variant's prereqs can be built (have explicit rules)
-                            if ($best_variant == 0) {
-                                my $found_buildable = 0;
-                                for (my $i = 0; $i < @rules; $i++) {
-                                    my @variant_deps = @{$deps_list[$i] || []};
-                                    my @expanded_deps = map { my $d = $_; $d =~ s/%/$stem/g; $d } @variant_deps;
-                                    use Cwd 'getcwd';
-                                    my $cwd = getcwd();
-                                    @expanded_deps = map { resolve_vpath($_, $cwd) } @expanded_deps;
-
-                                    my $all_can_build = 1;
-                                    for my $prereq (@expanded_deps) {
-                                        my $prereq_path = $prereq =~ m{^/} ? $prereq : "$cwd/$prereq";
-                                        unless (-e $prereq_path || prereq_can_be_built($prereq)) {
-                                            $all_can_build = 0;
-                                            last;
-                                        }
-                                    }
-                                    if ($all_can_build) {
-                                        $best_variant = $i;
-                                        $found_buildable = 1;
-                                        warn "DEBUG: Found buildable prerequisites for variant $i\n" if $ENV{SMAK_DEBUG};
-                                        last;
-                                    }
-                                }
-                            }
-
-                            # Use the best variant (either one with existing prereqs, or the first one)
-                            my @variant_deps = @{$deps_list[$best_variant] || []};
-                            my @expanded_deps = map { my $d = $_; $d =~ s/%/$stem/g; $d } @variant_deps;
-                            use Cwd 'getcwd';
-                            my $cwd = getcwd();
-                            @expanded_deps = map { resolve_vpath($_, $cwd) } @expanded_deps;
-
-                            $rule = $rules[$best_variant];
-                            $matched_pkey = $pkey;  # Save for multi-output sibling detection
-                            $matched_pvariant = $best_variant;
-                            # Prepend pattern-matched deps so they come first:
-                            # GNU make's $< is the pattern-matched source, not
-                            # an explicit-prereq addition. Explicit prereqs
-                            # already in @deps at this point.
-                            unshift @deps, @expanded_deps;
-                            warn "DEBUG: Using pattern rule variant $best_variant for $target (deps: @expanded_deps)\n" if $ENV{SMAK_DEBUG};
-                            last PATTERN_SEARCH;
-                        }
+                # GNU make's implicit rule search; the explicit
+                # prerequisites ought to exist
+                if (my $m = implicit_search($target, [@deps])) {
+                    $stem = $m->{stem};
+                    my @rules = ref($pattern_rule{$m->{pkey}}) eq 'ARRAY' ? @{$pattern_rule{$m->{pkey}}} : ($pattern_rule{$m->{pkey}});
+                    $rule = $rules[$m->{variant}] // '';
+                    $matched_pkey = $m->{pkey};
+                    $matched_pvariant = $m->{variant};
+                    use Cwd 'getcwd';
+                    my $cwd = getcwd();
+                    # $< is the pattern's prerequisite: first
+                    unshift @deps, map { resolve_vpath($_, $cwd) } @{$m->{deps}};
+                    warn "DEBUG: implicit rule $m->{pkey} #$m->{variant} for $target (deps: @{$m->{deps}})\n" if $ENV{SMAK_DEBUG};
                 }
             }
         }
@@ -7856,75 +7918,28 @@ sub build_target {
 
         # If still no rule found, try to find pattern rule match
         if (!$rule || $rule !~ /\S/) {
-            PATTERN_MATCH_FALLBACK: for my $match (find_matching_patterns($target)) {
-                my ($pkey, $match_stem) = @$match;
-                {
-                    $stem = $match_stem;  # Save stem for $* expansion
-
-                    # Pattern rules can have multiple variants
-                    my $rules_ref = $pattern_rule{$pkey};
-                    my $deps_ref = $pattern_deps{$pkey};
-
-                    # Handle both old single-rule format and new array format
-                    my @rules = ref($rules_ref) eq 'ARRAY' ? @$rules_ref : ($rules_ref);
-                    my @deps_list = ref($deps_ref->[0]) eq 'ARRAY' ? @$deps_ref : ([$deps_ref]);
-
-                    # Try to find a variant whose source file exists
-                    # If none exist, fall back to first variant (like GNU make)
-                    my $best_variant = 0;  # Default to first variant
-
-                    for (my $i = 0; $i < @rules; $i++) {
-                        my @variant_deps = @{$deps_list[$i] || []};
-
-                        # Expand % in dependencies with the stem
-                        my @expanded_deps = map { my $d = $_; $d =~ s/%/$stem/g; $d } @variant_deps;
-
-                        # Resolve dependencies through vpath
-                        use Cwd 'getcwd';
-                        my $cwd = getcwd();
-                        @expanded_deps = map { resolve_vpath($_, $cwd) } @expanded_deps;
-
-                        # Check if all prerequisites exist
-                        my $all_prereqs_ok = 1;
-                        for my $prereq (@expanded_deps) {
-                            my $prereq_path = $prereq =~ m{^/} ? $prereq : "$cwd/$prereq";
-                            unless (-e $prereq_path) {
-                                $all_prereqs_ok = 0;
-                                last;
-                            }
-                        }
-
-                        if ($all_prereqs_ok) {
-                            # Found a variant whose prerequisites all exist - use it
-                            $best_variant = $i;
-                            last;
-                        }
-                    }
-
-                    # Use the best variant (either one with existing prereqs, or the first one)
-                    my @variant_deps = @{$deps_list[$best_variant] || []};
-                    @deps = map { my $d = $_; $d =~ s/%/$stem/g; $d } @variant_deps;
-                    $rule = $rules[$best_variant] || '';
-                    $matched_pkey = $pkey;  # Save for multi-output sibling detection
-                    $matched_pvariant = $best_variant;
-
-                    # Resolve dependencies through vpath
-                    use Cwd 'getcwd';
-                    my $cwd = getcwd();
-                    @deps = map { resolve_vpath($_, $cwd) } @deps;
-                    last PATTERN_MATCH_FALLBACK;
-                }
-        }
+            if (my $m = implicit_search($target, [])) {
+                $stem = $m->{stem};
+                my @rules = ref($pattern_rule{$m->{pkey}}) eq 'ARRAY' ? @{$pattern_rule{$m->{pkey}}} : ($pattern_rule{$m->{pkey}});
+                $rule = $rules[$m->{variant}] // '';
+                $matched_pkey = $m->{pkey};
+                $matched_pvariant = $m->{variant};
+                use Cwd 'getcwd';
+                my $cwd = getcwd();
+                @deps = map { resolve_vpath($_, $cwd) } @{$m->{deps}};
+                warn "DEBUG: implicit rule $m->{pkey} #$m->{variant} for $target (deps: @{$m->{deps}})\n" if $ENV{SMAK_DEBUG};
+            }
         }
 
         # If still no rule found, try built-in implicit rules (like Make's built-in rules)
-        if (!$rule || $rule !~ /\S/) {
+        if ((!$rule || $rule !~ /\S/) && !$switch{r}) {
             # Check for object file (.o) targets
             if ($target =~ /^(.+)\.o$/) {
                 my $base = $1;
                 # Try different source file extensions in order (C first, then C++)
                 my @source_exts = ('c', 'cc', 'cpp', 'C', 'cxx', 'c++');
                 for my $ext (@source_exts) {
+                    next if $pattern_cancelled{"$makefile\t%.o\t%.$ext"};   # `%.o: %.c` with no recipe
                     my $source = "$base.$ext";
                     # Check if source file exists
                     if (-f $source) {
@@ -8060,13 +8075,18 @@ sub build_target {
 
     # make: a prerequisite that is no target, matches no rule and is not a
     # file (here or through VPATH) cannot be made
-    if ($depth > 0 && !$is_phony && !$matched_key && !$matched_pkey && $suffix_source eq ''
+    # (.DEFAULT's recipe makes it, if there is one)
+    if (!$is_phony && !$matched_key && !$matched_pkey && $suffix_source eq ''
         && ($rule // '') eq '' && !@deps && !@order_only_prereqs
         && !exists $pseudo_deps{$key} && !$relay_capture_mode
         && !-e $target && !-e resolve_vpath($target, '.')) {
-        die "$MKP: *** No rule to make target '$target'"
-            . (defined $needed_by ? ", needed by '$needed_by'" : '')
-            . ($keep_going ? ".\n" : ".  Stop.\n");
+        if (defined(my $def = default_recipe())) {
+            $rule = $def;
+        } elsif ($depth > 0) {
+            die "$MKP: *** No rule to make target '$target'"
+                . (defined $needed_by ? ", needed by '$needed_by'" : '')
+                . ($keep_going ? ".\n" : ".  Stop.\n");
+        }
     }
 
     # Warn if phony target exists as a file
@@ -14563,65 +14583,17 @@ sub run_job_master {
 
             # Fall back to pattern rules if no suffix rule found
             if (!($rule && $rule =~ /\S/)) {
-            for my $match (find_matching_patterns($target)) {
-                my ($pkey, $match_stem) = @$match;
-                {
-                        # Found matching pattern rule - use its rule AND add pattern deps
-                        my $rule_ref = $pattern_rule{$pkey} || '';
-                        my $deps_ref = $pattern_deps{$pkey} || [];
-                        # Handle both single rule (string) and multiple variants (array)
-                        my @rules = ref($rule_ref) eq 'ARRAY' ? @$rule_ref : ($rule_ref);
-                        my @deps_list;
-                        if (ref($deps_ref) eq 'ARRAY' && @$deps_ref && ref($deps_ref->[0]) eq 'ARRAY') {
-                            @deps_list = @$deps_ref;
-                        } elsif (ref($deps_ref) eq 'ARRAY') {
-                            @deps_list = ($deps_ref);
-                        }
-
-                        # Pick the variant whose first dep (pattern source)
-                        # exists on disk. GNU make does the same: try each
-                        # pattern rule variant and use the first whose
-                        # prerequisites can be satisfied.
-                        use Cwd 'getcwd';
-                        my $cwd = getcwd();
-                        my $best = 0;
-                        for (my $i = 0; $i < @rules; $i++) {
-                            my @vd = @{$deps_list[$i] || []};
-                            next unless @vd;
-                            my $first = $vd[0];
-                            $first =~ s/%/$match_stem/g;
-                            my $p = $first =~ m{^/} ? $first : "$cwd/$first";
-                            if (-e $p || -e resolve_vpath($first, $cwd)) {
-                                $best = $i;
-                                last;
-                            }
-                        }
-
-                        $rule = $rules[$best];
-                        $stem = $match_stem;  # Save stem for $* expansion
-                        $matched_pattern_key = $pkey;  # Save for multi-output detection
-                        $matched_variant = $best;
-
-                        # Add pattern rule deps (needed for $< expansion and dependency tracking).
-                        # Prepend so pattern-matched source is first ($<).
-                        my @pdeps = @{$deps_list[$best] || []};
-                        my @new_pdeps;
-                        for my $pd (@pdeps) {
-                            my $expanded_dep = $pd;
-                            $expanded_dep =~ s/%/$stem/g;
-                            push @new_pdeps, $expanded_dep;
-                        }
-                        # If pattern source already appears in @deps (e.g., it
-                        # was auto-added earlier), remove it first so the
-                        # unshift actually puts it at position 0. This
-                        # matters for $< in the recipe.
-                        my %new_set = map { $_ => 1 } @new_pdeps;
-                        @deps = grep { !$new_set{$_} } @deps;
-                        unshift @deps, @new_pdeps;
-                        print STDERR "Found pattern rule for target '$target' (variant=$best stem='$stem')\n" if $ENV{SMAK_DEBUG};
-                        print STDERR "  after unshift, deps[0..2] = [" . join(", ", @deps[0..2]) . "]\n" if $ENV{SMAK_DEBUG};
-                        last;
-                }
+            if (my $m = implicit_search($target, [@deps], 0, 0, undef, $dir)) {
+                my $rr = $pattern_rule{$m->{pkey}};
+                $rule = (ref($rr) eq 'ARRAY' ? $rr->[$m->{variant}] : $rr) // '';
+                $stem = $m->{stem};
+                $matched_pattern_key = $m->{pkey};
+                $matched_variant = $m->{variant};
+                # the pattern's prerequisites first ($<)
+                my %new_set = map { $_ => 1 } @{$m->{deps}};
+                @deps = grep { !$new_set{$_} } @deps;
+                unshift @deps, @{$m->{deps}};
+                print STDERR "Found pattern rule for target '$target' (variant=$m->{variant} stem='$stem')\n" if $ENV{SMAK_DEBUG};
             }
             }  # End of pattern rule fallback block
         }
@@ -14666,130 +14638,24 @@ sub run_job_master {
 
             # Fall back to pattern rules if no suffix rule found
             if (!($rule && $rule =~ /\S/)) {
-            PATTERN_LOOP: for my $match (find_matching_patterns($target)) {
-                my ($pkey, $match_stem) = @$match;
-                my $pattern = (split /\t/, $pkey, 2)[1];
-                {
-                        my $deps_ref = $pattern_deps{$pkey} || [];
-                        my $rule_ref = $pattern_rule{$pkey} || '';
-                        $stem = $match_stem;  # Save stem for $* expansion
-                        $matched_pattern_key = $pkey;  # Save for multi-output detection
-
-                        # Check if we have multiple variants (array of arrays)
-                        if (ref($deps_ref) eq 'ARRAY' && @$deps_ref && ref($deps_ref->[0]) eq 'ARRAY') {
-                            # Multiple variants - find one whose source file exists
-                            my $found_variant = 0;
-                            for my $vi (0 .. $#$deps_ref) {
-                                my @variant_deps = @{$deps_ref->[$vi]};
-                                # Expand stem and makefile variables in deps
-                                @variant_deps = map {
-                                    my $d = $_;
-                                    $d =~ s/%/$stem/g;
-                                    $d = expand_vars($d);  # Expand $(srcdir) etc.
-                                    # Also expand $MV{VAR} format
-                                    while ($d =~ /\$MV\{([^}]+)\}/) {
-                                        my $var = $1;
-                                        my $val = $MV{$var} // '';
-                                        $d =~ s/\$MV\{\Q$var\E\}/$val/;
-                                    }
-                                    $d;
-                                } @variant_deps;
-                                my @resolved_deps = map { resolve_vpath($_, $dir) } @variant_deps;
-                                # Check if the first dep (source file) exists or can be built
-                                my $first_dep = $variant_deps[0] // '';
-                                my $first_dep_key = "$makefile\t$first_dep";
-                                my $source_exists = @resolved_deps && -f $resolved_deps[0];
-                                my $source_can_be_built = exists $fixed_rule{$first_dep_key} || exists $pattern_rule{$first_dep_key};
-                                # Also check pattern rule matching (e.g., parse.cc matches parse%cc pattern)
-                                if (!$source_can_be_built && $first_dep ne '') {
-                                    # a rule that can actually make it (git: `git-%: %.o ...` for
-                                    # the source git-difftool--helper.sh wanted
-                                    # difftool--helper.sh.o, which %.o: %.c cannot make)
-                                    $source_can_be_built = 1
-                                        if grep { pattern_rule_viable($_->[0], $_->[1]) } find_matching_patterns($first_dep);
-                                }
-                                # A rule with no normal prerequisites (`x/%.o: | x/%/.`) always applies.
-                                if ($source_exists || $source_can_be_built || !@variant_deps) {
-                                    @deps = @resolved_deps;
-                                    $rule = ref($rule_ref) eq 'ARRAY' ? $rule_ref->[$vi] : $rule_ref;
-                                    $matched_variant = $vi;
-                                    print STDERR "Matched pattern rule '$pattern' variant $vi for target '$target' (stem='$stem', source " . ($source_exists ? "exists" : "can be built") . ")\n" if $ENV{SMAK_DEBUG};
-                                    $found_variant = 1;
-                                    last PATTERN_LOOP;
-                                }
-                            }
-                            # If no variant's source exists:
-                            # - In dry-run mode: fall back to first variant (like GNU make) to show what would run
-                            # - In real build: skip this pattern rule (can't build without source)
-                            if (!$found_variant) {
-                                if ($dry_run_mode) {
-                                    # Dry-run: use first variant to show what command would run
-                                    my @variant_deps = @{$deps_ref->[0] || []};
-                                    @variant_deps = map {
-                                        my $d = $_;
-                                        $d =~ s/%/$stem/g;
-                                        $d = expand_vars($d);
-                                        while ($d =~ /\$MV\{([^}]+)\}/) {
-                                            my $var = $1;
-                                            my $val = $MV{$var} // '';
-                                            $d =~ s/\$MV\{\Q$var\E\}/$val/;
-                                        }
-                                        $d;
-                                    } @variant_deps;
-                                    @deps = map { resolve_vpath($_, $dir) } @variant_deps;
-                                    $rule = ref($rule_ref) eq 'ARRAY' ? $rule_ref->[0] : $rule_ref;
-                                    print STDERR "Dry-run: Using first variant of pattern rule '$pattern' for target '$target' (stem='$stem', no source exists)\n" if $ENV{SMAK_DEBUG};
-                                    last PATTERN_LOOP;
-                                } else {
-                                    print STDERR "Skipping pattern rule '$pattern' for target '$target' (stem='$stem', no source file exists)\n" if $ENV{SMAK_DEBUG};
-                                    $matched_pattern_key = undef;
-                                    $stem = '';
-                                    # Don't break - continue looking for other pattern rules
-                                }
-                            }
-                        } else {
-                            # Single variant or flat deps array
-                            my @candidate_deps = ref($deps_ref) eq 'ARRAY' ? @$deps_ref : ();
-                            # Expand stem and makefile variables in deps
-                            @candidate_deps = map {
-                                my $d = $_;
-                                $d =~ s/%/$stem/g;
-                                $d = expand_vars($d);  # Expand $(srcdir) etc.
-                                # Also expand $MV{VAR} format (internal variable storage)
-                                while ($d =~ /\$MV\{([^}]+)\}/) {
-                                    my $var = $1;
-                                    my $val = $MV{$var} // '';
-                                    $d =~ s/\$MV\{\Q$var\E\}/$val/;
-                                }
-                                $d;
-                            } @candidate_deps;
-                            my @resolved_deps = map { resolve_vpath($_, $dir) } @candidate_deps;
-
-                            # Check if the first dep (source file) exists or can be built
-                            my $first_dep = $candidate_deps[0] // '';
-                            my $first_dep_key = "$makefile\t$first_dep";
-                            my $source_exists = @resolved_deps && (-f $resolved_deps[0] || -f "$dir/$candidate_deps[0]");
-                            my $source_can_be_built = exists $fixed_rule{$first_dep_key} || exists $pattern_rule{$first_dep_key};
-                            if (@resolved_deps && !$source_exists && !$source_can_be_built && !$dry_run_mode) {
-                                # Source file doesn't exist and can't be built, skip this pattern rule
-                                # (But in dry-run mode, show what would run)
-                                print STDERR "Skipping pattern rule '$pattern' for target '$target' (stem='$stem', source '$resolved_deps[0]' not found and no rule to build it)\n" if $ENV{SMAK_DEBUG};
-                                $matched_pattern_key = undef;
-                                $stem = '';
-                                # Don't break - continue looking for other pattern rules
-                            } else {
-                                @deps = @resolved_deps;
-                                $rule = ref($rule_ref) eq 'ARRAY' ? $rule_ref->[0] : $rule_ref;
-                                if ($ENV{SMAK_DEBUG} && "@candidate_deps" ne "@deps") {
-                                    print STDERR "  Deps after vpath: " . join(", ", @deps) . "\n";
-                                }
-                                print STDERR "Matched pattern rule '$pattern' for target '$target' (stem='$stem')\n" if $ENV{SMAK_DEBUG};
-                                last PATTERN_LOOP;
-                            }
-                        }
-                    }
+            if (my $m = implicit_search($target, [], 0, 0, undef, $dir)) {
+                my $rr = $pattern_rule{$m->{pkey}};
+                $rule = (ref($rr) eq 'ARRAY' ? $rr->[$m->{variant}] : $rr) // '';
+                $stem = $m->{stem};
+                $matched_pattern_key = $m->{pkey};
+                $matched_variant = $m->{variant};
+                @deps = map { resolve_vpath($_, $dir) } @{$m->{deps}};
+                print STDERR "Matched pattern rule '$m->{pkey}' variant $m->{variant} for target '$target' (stem='$stem')\n" if $ENV{SMAK_DEBUG};
             }
             }  # End of pattern rule fallback block
+        }
+
+        # make: a file no rule makes is made by .DEFAULT's recipe
+        if (!@deps && !($rule && $rule =~ /\S/) && !$matched_pattern_key
+            && !exists $fixed_deps{$key} && !exists $pseudo_deps{$key} && !is_declared_phony($target)
+            && !-e ($target =~ m{^/} ? $target : "$dir/$target") && !-e resolve_vpath($target, $dir)) {
+            my $def = default_recipe();
+            $rule = $def if defined $def;
         }
 
         # Get order-only prerequisites (must be built before target but don't affect timestamps)

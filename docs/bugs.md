@@ -189,9 +189,29 @@ variables/MAKEFLAGS.
 - [ ] Under -j, the error for a failing line the job-master runs itself can
   come before that line's echo: the echo goes through the client (OUTPUT),
   the error straight to stderr.
-- [ ] Implicit rule search uses a pattern rule whose prerequisites neither
-  exist nor can be made (`a: b.o` with no b.c runs `cc -c b.c`: make says
-  "No rule to make target 'b.o'"); features/implicit_search, 67 cases.
+- [x] Implicit rule search used a pattern rule whose prerequisites neither
+  exist nor can be made (`a: b.o` with no b.c ran `cc -c b.c`: make says
+  "No rule to make target 'b.o'"). Now GNU make's search (implicit_search,
+  sequential and job-master): matching rules shortest stem first, then in
+  definition order; match-anything rules only without a specific match and
+  never for a chained file unless terminal (`%:: x`); a rule applies if its
+  prerequisites exist, ought to exist (targets, explicit prerequisites of
+  the target), are found through VPATH, or (second pass) can be made by a
+  chain; then a compatibility pass. Also: a pattern rule with no recipe
+  cancels the rule with the same prerequisites (built-ins too), one with a
+  recipe replaces it (%pattern_rule was misaligned with %pattern_deps for
+  recipeless pattern rules); built-in `%.o: %.c` etc. come after the
+  makefile's `%.o:` rules instead of being dropped; -r drops built-in
+  rules; .DEFAULT's recipe makes files no rule makes. implicit_search 67 ->
+  9 (the rest need GNU's other built-in rules, f77 etc., and circular
+  dependency messages).
+- [x] Pattern-specific variables of several matching patterns were applied
+  in hash order (results changed between runs); now longer stems first, so
+  the more specific pattern wins, then definition order.
+- [ ] Under -j, "Nothing to be done for 'all'." is missing when the recipe
+  that ran expands to nothing (`hello: ; $(info hi)`).
+- [ ] Only the C/C++ `%.o` built-in rules exist (no `%: %.c` link rule as a
+  pattern, no f77/yacc/lex/... ones).
 - [ ] Accepted but not acted on yet: -t, -q, -B, -I (and .INCLUDE_DIRS), -W,
   -o, --eval, --trace, --debug/-d, -p, -L, -O, -l, --shuffle,
   --warn-undefined-variables, -i.

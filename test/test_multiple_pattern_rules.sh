@@ -92,16 +92,17 @@ else
     exit 1
 fi
 
-# Test 3: Missing source file should fall back to first rule (.c)
+# Test 3: no source for any rule: make says it has no rule (no rule
+# applies; smak used to fall back to the first one, the .c rule)
 echo ""
-echo "Test 3: Missing source - fallback to first rule"
+echo "Test 3: Missing source - no rule"
 rm -f test.c test.cc test.cpp test.o
 OUTPUT=$(${USR_SMAK_SCRIPT:-smak} -n test.o 2>&1)
 
-if echo "$OUTPUT" | grep -q "test.c"; then
-    echo "  ✓ PASS: Falls back to .c rule when no source exists"
+if echo "$OUTPUT" | grep -q "No rule to make target 'test.o'"; then
+    echo "  ✓ PASS: No rule to make target 'test.o'"
 else
-    echo "  ✗ FAIL: Did not fall back to .c rule"
+    echo "  ✗ FAIL: no 'No rule to make target' error"
     echo "Output: $OUTPUT"
     exit 1
 fi

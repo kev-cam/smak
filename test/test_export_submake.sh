@@ -60,7 +60,7 @@ check() {  # name, [make arguments]
     local want got j g w
     want=$(CFLAGS=-O1 make --no-print-directory "$@" 2>&1)
     for j in "" "-j2" "-j2 --no-builtins"; do
-        got=$(CFLAGS=-O1 timeout 120 $SMAK $j "$@" 2>&1)
+        got=$(CFLAGS=-O1 timeout 120 $SMAK --no-print-directory $j "$@" 2>&1)
         if [ -n "$j" ]; then g=$(sort <<<"$got"); w=$(sort <<<"$want"); else g=$got; w=$want; fi
         if [ "$g" == "$w" ]; then
             echo "PASS: $name ${j:-seq}"

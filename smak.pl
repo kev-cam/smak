@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 use strict;
 use warnings;
-use Getopt::Long qw(:config);
+use Getopt::Long qw(:config no_ignore_case);   # -s/-S, -r/-R, -e/-E ... differ
 use FindBin qw($RealBin);
 use File::Path qw(make_path);
 use File::Spec;
@@ -352,6 +352,15 @@ if ($reconnect || $kill_old_js) {
     }
 }
 
+# $(MAKELEVEL): 0 at the top, one more in each sub-make (whose messages
+# say smak[N]:). Recipes and $(shell) see the next level.
+{
+    my $l = $ENV{MAKELEVEL} // '';
+    $Smak::makelevel = $l =~ /^\d+$/ ? $l : 0;
+    $Smak::MKP = $Smak::makelevel ? "smak[$Smak::makelevel]" : 'smak';
+    $ENV{MAKELEVEL} = $Smak::makelevel + 1;
+}
+
 # Detect recursive invocation early to prevent USR_SMAK_OPT from enabling parallel builds
 my $is_recursive = 0;
 if (defined $ENV{SMAK_RECURSION_LEVEL}) {
@@ -365,20 +374,36 @@ if (defined $ENV{SMAK_RECURSION_LEVEL}) {
 # GNU make options that recursive makefiles pass around and that need no
 # action from smak (output decoration, builtin-rule toggles, load limits).
 # Accepting them keeps `$(MAKE) --no-print-directory -C lib` and friends working.
+# GNU make switches given on the command line go into $(MAKEFLAGS) (not
+# those from USR_SMAK_OPT, smak's own defaults).
+my $record_switches = 0;
+sub gsw {
+    my ($name, $arg) = @_;
+    return unless $record_switches;
+    my $s = $Smak::SWITCH_BY_NAME{$name} or return;
+    $arg = $Smak::SWITCH_NOARG{$name} if defined $arg && $arg eq '' && exists $Smak::SWITCH_NOARG{$name};
+    Smak::set_switch($s, $arg, 'cmd');
+}
 sub gnu_make_compat_options {
-    my $ignore = sub { };
-    return (
-        'w|print-directory'           => $ignore,
-        'no-print-directory'          => $ignore,
-        'r|no-builtin-rules'          => $ignore,
-        'no-builtin-variables'        => $ignore,   # -R: same as -r (options are case-insensitive)
-        'warn-undefined-variables'    => $ignore,
-        'no-silent'                   => $ignore,
-        'l|load-average|max-load:s'   => $ignore,
-        'O|output-sync:s'             => $ignore,
-        'jobserver-auth|jobserver-fds=s' => $ignore,
-        'no-keep-going|stop'          => sub { $keep_going = 0; },   # no -S: it would shadow -s
-    );
+    my %o;
+    # switches with nothing more to do here
+    for my $spec ('w|print-directory', 'no-print-directory', 'r|no-builtin-rules',
+                  'R|no-builtin-variables', 'warn-undefined-variables', 'e|environment-overrides',
+                  'i|ignore-errors', 't|touch', 'q|question', 'B|always-make', 'd',
+                  'L|check-symlink-times', 'p|print-data-base', 'b', 'm', 'trace') {
+        my ($name) = $spec =~ /^([^|]+)/;
+        $o{$spec} = sub { gsw($name) };
+    }
+    for my $spec ('l|load-average|max-load:s', 'O|output-sync:s', 'debug:s', 'shuffle:s',
+                  'I|include-dir=s', 'W|what-if|new-file|assume-new=s', 'o|old-file|assume-old=s',
+                  'E|eval=s', 'sync-mutex=s', 'jobserver-style=s', 'temp-stdin=s') {
+        my ($name) = $spec =~ /^([^|:=]+)/;
+        $o{$spec} = sub { gsw($name, $_[1]) };
+    }
+    $o{'jobserver-auth|jobserver-fds=s'} = sub { };
+    $o{'S|no-keep-going|stop'} = sub { $keep_going = 0; gsw('S') };
+    $o{'no-silent'} = sub { $silent = 0; gsw('no-silent') };
+    return %o;
 }
 
 # GNU make's short options may be bundled and take their argument attached:
@@ -394,9 +419,9 @@ sub split_gnu_short_options {
         keep-going stop);
     my %own_arg = map { $_ => 1 } qw(Ks Kscript ssh cd local-workers scanner
         retries test file makefile directory);
-    my %needs_arg = map { $_ => 1 } qw(C f I o W);       # -f FILE / -fFILE
+    my %needs_arg = map { $_ => 1 } qw(C E f I o W);     # -f FILE / -fFILE
     my %opt_arg   = map { $_ => 1 } qw(j l O);           # -j / -j4
-    my $flags = 'bBdehikLnpqrRsStvw';
+    my $flags = 'bBdehikLmnpqrRsStvw';
     my @out;
     while (@in) {
         my $a = shift @in;
@@ -423,7 +448,7 @@ sub split_gnu_short_options {
                 my $rest = substr($w, $i + 1);
                 if ($c eq 'O') { push @parts, $rest ne '' ? "-O=$rest" : '-O'; $i = length $w; }
                 else {
-                    my ($n) = $rest =~ /^(\d*)/;
+                    my ($n) = $c eq 'l' ? $rest =~ /^([\d.]*)/ : $rest =~ /^(\d*)/;   # -l2.5
                     push @parts, $n ne '' ? "-$c=$n" : "-$c";
                     $i += 1 + length $n;
                 }
@@ -479,8 +504,19 @@ if (defined $ENV{USR_SMAK_OPT} && !$is_recursive) {
     @ARGV = @saved_argv;
 }
 
+# GNU make: switches in the environment's GNUMAKEFLAGS and MAKEFLAGS count
+# as given on the command line; the variable definitions after them are
+# command-line variables, older than this command line's.
+my @env_makeflags_rest;
+for my $ev ('GNUMAKEFLAGS', 'MAKEFLAGS') {
+    next unless defined $ENV{$ev} && $ENV{$ev} =~ /\S/;
+    push @env_makeflags_rest, Smak::decode_makeflags($ENV{$ev}, 'cmd');
+}
+delete $ENV{GNUMAKEFLAGS};
+
 # Parse command-line options (override environment)
 my $scanner_paths;
+$record_switches = 1;
 GetOptions(
     'f|file|makefile=s' => \$makefile,
     'C|directory=s' => \$directory,
@@ -489,11 +525,11 @@ GetOptions(
     'v|version' => \$version,
     'Ks|Kscript=s' => \$script_file,
     'Kreport' => \$report,
-    'n|just-print|dry-run|recon' => \$dry_run,
-    's|silent|quiet' => \$silent,
+    'n|just-print|dry-run|recon' => sub { $dry_run = 1; gsw('n') },
+    's|silent|quiet' => sub { $silent = 1; gsw('s') },
     'yes' => \$yes,
-    'j|jobs:i' => sub { $jobs = $_[1]; $jobs_specified = 1; },
-    'k|keep-going' => \$keep_going,
+    'j|jobs:i' => sub { $jobs = $_[1]; $jobs_specified = 1; gsw('j', $_[1] || '') },
+    'k|keep-going' => sub { $keep_going = 1; gsw('k') },
     'fail-fast:i' => sub { $fail_fast = ($_[1] && $_[1] > 0) ? $_[1] : 1; },
     'cli' => \$cli,
     'verbose' => \$verbose,
@@ -509,6 +545,18 @@ GetOptions(
     'test-worker' => \$test_worker,
     gnu_make_compat_options(),
 ) or die "Error in command line arguments\n";
+$record_switches = 0;
+
+# Switches that came from MAKEFLAGS in the environment
+$silent = 1 if Smak::switch_on('s') && !$silent;
+$keep_going = $Smak::switch{k} if defined $Smak::switch{k};
+$dry_run = 1 if Smak::switch_on('n');
+# -jN inherited from a make above: not by a smak under a smak (it shares
+# its job-master), nor once -j is given here
+if (!$jobs_specified && !$is_recursive && defined $Smak::switch{j}) {
+    $jobs = $Smak::switch{j} eq '' ? 'auto' : $Smak::switch{j};
+    $jobs_specified = 1;
+}
 
 # Handle -j without number (unlimited jobs, use CPU count)
 if (defined $jobs && $jobs eq "auto") {
@@ -532,40 +580,24 @@ if (!defined $retries) {
     $retries = ($jobs > 0) ? 1 : 0;
 }
 
-# Command-line variables reach sub-makes through MAKEFLAGS, as in GNU make:
-# the part after " -- " holds VAR=value words with spaces escaped by '\'.
-# Inherited ones come first so this invocation's own arguments override them.
-if (defined $ENV{MAKEFLAGS} && $ENV{MAKEFLAGS} =~ /(?:^|\s)--\s+(.*)$/s) {
-    for my $word ($1 =~ /((?:\\.|\S)+)/g) {
-        (my $w = $word) =~ s/\\(.)/$1/g;
-        Smak::set_cmd_var($1, $2) if $w =~ /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s;
-    }
-}
-
-# Parse variable assignments and targets from remaining arguments
+# Command-line variables: VAR=value, VAR:=value ... The inherited ones (in
+# MAKEFLAGS after " -- ") come first so this invocation's own override them;
+# they reach sub-makes through MAKEFLAGS again (Smak::define_makeflags).
 my @targets;
+for my $w (@env_makeflags_rest) {
+    my @def = Smak::cmdline_var_def($w);
+    Smak::set_cmd_var(@def) if @def;
+}
 for my $arg (@ARGV) {
-    if ($arg =~ /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/) {
-        # Variable assignment (VAR=VALUE)
-        Smak::set_cmd_var($1, $2);
+    my @def = Smak::cmdline_var_def($arg);
+    if (@def) {
+        Smak::set_cmd_var(@def);
     } else {
-        # Target name
-        push @targets, $arg;
+        push @targets, $arg;   # Target name
     }
 }
 Smak::set_cmd_goals(@targets);   # $(MAKECMDGOALS)
-
-{
-    my $cv = Smak::get_cmd_vars();
-    if (%$cv) {
-        my $flags = $ENV{MAKEFLAGS} // '';
-        $flags =~ s/(?:^|\s)--\s.*$//s;
-        $ENV{MAKEFLAGS} = "$flags -- " . join(' ', map {
-            (my $v = $cv->{$_}) =~ s/([\\\s])/\\$1/g;
-            "$_=$v";
-        } sort keys %$cv);
-    }
-}
+Smak::define_makeflags();
 
 if ($help) {
     print_help();
@@ -622,7 +654,34 @@ if ($test_worker) {
 
 # Change directory if -C option is specified
 if ($directory) {
-    chdir($directory) or die "smak: Cannot change to directory '$directory': $!\n";
+    chdir($directory) or die "$Smak::MKP: *** $directory: $!.  Stop.\n";
+}
+
+# "Entering directory" / "Leaving directory": with -w, and by default in a
+# sub-make or under -C unless -s or --no-print-directory (make prints them
+# around its first and last output; here around the whole run).
+my $entered_dir;
+my $main_pid = $$;
+if (!$help && !$version && !$cli
+    && (defined $Smak::switch{w} ? $Smak::switch{w}
+        : (!$silent && ($Smak::makelevel > 0 || $directory)))) {
+    require Cwd;
+    my $dir = Cwd::getcwd();
+    if ($ENV{SMAK_JOB_SERVER}) {
+        # relayed through the job-master (or printed below if that fails)
+        @Smak::dir_msgs = ("$Smak::MKP: Entering directory '$dir'",
+                           "$Smak::MKP: Leaving directory '$dir'");
+    } else {
+        $entered_dir = $dir;
+        print "$Smak::MKP: Entering directory '$entered_dir'\n";
+        STDOUT->flush();
+    }
+}
+END {
+    if (defined $entered_dir && $$ == $main_pid) {
+        STDERR->flush();
+        print "$Smak::MKP: Leaving directory '$entered_dir'\n";
+    }
 }
 
 # GNU make looks for GNUmakefile, makefile and Makefile, in that order.
@@ -634,12 +693,12 @@ $makefile //= (grep { -f $_ } qw(GNUmakefile makefile Makefile))[0] // 'Makefile
 if (!-e $makefile && !-e 'CMakeCache.txt' && !$cli && $test eq '' && $check eq ''
     && !defined $scanner_paths && !$ssh_host) {   # -scanner, -ssh: no local makefile needed
     if ($makefile_given) {
-        print STDERR "smak: $makefile: No such file or directory\n",
-                     "smak: *** No rule to make target '$makefile'.  Stop.\n";
+        print STDERR "$Smak::MKP: $makefile: No such file or directory\n",
+                     "$Smak::MKP: *** No rule to make target '$makefile'.  Stop.\n";
         exit 2;
     }
     unless (@targets) {
-        print STDERR "smak: *** No targets specified and no makefile found.  Stop.\n";
+        print STDERR "$Smak::MKP: *** No targets specified and no makefile found.  Stop.\n";
         exit 2;
     }
     $makefile = '/dev/null';
@@ -654,7 +713,7 @@ if ($ssh_host eq 'fuse') {
         $remote_cd = $remote_path unless $remote_cd;
         print "Detected FUSE mount: $server:$remote_path\n" if $verbose;
     } else {
-        die "smak: -ssh=fuse specified but current directory is not on a FUSE filesystem\n";
+        die "$Smak::MKP: -ssh=fuse specified but current directory is not on a FUSE filesystem\n";
     }
 }
 
@@ -1206,6 +1265,7 @@ if (SmakCMake::is_cmake_build_dir('.')) {
         print STDERR $@;
         exit 2;
     };
+    Smak::finish_makeflags();
     Smak::remake_missing_includes($makefile);
 }
 
@@ -1222,6 +1282,11 @@ if ($ENV{SMAK_JOB_SERVER}) {
     my $rc = Smak::relay_to_job_server(@targets);
     exit($rc) if defined $rc;
     delete $ENV{SMAK_JOB_SERVER};
+    if (@Smak::dir_msgs) {   # not relayed: this smak builds by itself
+        print "$Smak::dir_msgs[0]\n";
+        ($entered_dir) = $Smak::dir_msgs[0] =~ /'(.*)'$/;
+        @Smak::dir_msgs = ();
+    }
 }
 
 SEQUENTIAL_BUILD:
@@ -1233,7 +1298,7 @@ SEQUENTIAL_BUILD:
 if ($check) {
     my $check_target = @targets ? $targets[0] : Smak::get_default_target();
     unless (defined $check_target) {
-        die "smak: *** No target specified for -check and no default target found. Stop.\n";
+        die "$Smak::MKP: *** No target specified for -check and no default target found. Stop.\n";
     }
     my ($match, $report) = Smak::run_check_mode($check_target, $makefile);
     # Only print output if not quiet mode
@@ -1249,7 +1314,7 @@ if ($check) {
 if ($test) {
     my ($target1, $target2) = split(/,/, $test, 2);
     unless (defined $target1 && defined $target2 && $target1 ne '' && $target2 ne '') {
-        die "smak: *** -test requires two comma-separated targets (e.g., -test=clean,all). Stop.\n";
+        die "$Smak::MKP: *** -test requires two comma-separated targets (e.g., -test=clean,all). Stop.\n";
     }
     my $exit = Smak::run_test_mode($target1, $target2, $makefile);
     exit($exit);
@@ -1366,14 +1431,20 @@ if ($cli) {
 # A goal, with make's message when building it started no command:
 # "'X' is up to date." for a target with a recipe, "Nothing to be done for
 # 'X'." for one without (or a phony one). -s silences both.
+my $kg_goal_failed = 0;
 sub build_goal {
     my ($goal) = @_;
     my $before = $Smak::commands_started;
-    build_target($goal);
+    if ($Smak::keep_going && !$Smak::job_server_socket) {
+        # -k: the other goals are still made
+        unless (Smak::keep_going_build($goal)) { $kg_goal_failed = 1; return; }
+    } else {
+        build_target($goal);
+    }
     return if $silent || $Smak::silent_mode || $dry_run;
     return if $Smak::commands_started != $before;
     my $msg = ($Smak::target_has_cmds{$goal} && !Smak::is_declared_phony($goal))
-        ? "smak: '$goal' is up to date.\n" : "smak: Nothing to be done for '$goal'.\n";
+        ? "$Smak::MKP: '$goal' is up to date.\n" : "$Smak::MKP: Nothing to be done for '$goal'.\n";
     print $msg;
 }
 
@@ -1389,19 +1460,20 @@ if (!$debug) {
             if (defined $default_target) {
                 build_goal($default_target);
             } else {
-                die "smak: *** No targets.  Stop.\n";
+                die "$Smak::MKP: *** No targets.  Stop.\n";
             }
         } else {
             # Build specified targets.  Refuse up front what make would refuse:
             # a goal with no rule of any kind and no file behind it.
             foreach my $target (@targets) {
-                die "smak: *** No rule to make target '$target'.  Stop.\n"
+                die "$Smak::MKP: *** No rule to make target '$target'.  Stop.\n"
                     unless Smak::goal_has_rule($target);
             }
             foreach my $target (@targets) {
                 build_goal($target);
             }
         }
+        die $Smak::NOT_REMADE if $kg_goal_failed;   # messages printed already
     };
 
     # make deletes the intermediate files it made (sequential build; the
@@ -1562,7 +1634,7 @@ if (!$debug) {
     } else {
         # Not in report mode - re-throw the build error if it failed
         if ($build_failed) {
-            print STDERR $build_error;
+            print STDERR $build_error unless $build_error eq $Smak::NOT_REMADE;
             exit 2;   # GNU make's status for a failed build
         }
     }

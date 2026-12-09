@@ -9,6 +9,15 @@ cd "$(dirname "$0")"
 MAKEFILE="test_objext_expansion.mk"
 FAILED=0
 
+# The objects' sources must exist: without them make (and smak) stops with
+# "No rule to make target 'src/lib.o'". Run in a scratch copy that has them.
+work=$(mktemp -d)
+trap 'rm -rf "${work:?}"' EXIT
+cp "$MAKEFILE" "$work/"
+mkdir -p "$work/src"
+for f in lib util ident parse lexer; do : > "$work/src/$f.c"; done
+cd "$work"
+
 # Note: --check skipped - this Makefile uses automake-style nested variable
 # expansion ($(am__v_AR_$(V))) which smak doesn't fully expand yet.
 # The test below validates OBJEXT expansion directly.

@@ -129,8 +129,62 @@ the second gave 1096 failures in 103 of 135 categories. Fixed so far:
 - **Still open from these categories:** under -j a goal's recipe is
   expanded before the job-master has made its prerequisites (`$(error)` in
   it fires first); a multi-line recipe failing under -j is reported at its
-  last line (the worker does not say which line failed); messages from a
-  sub-make lack make's `smak[1]:` level prefix (MAKELEVEL).
+  last line (the worker does not say which line failed).
+
+### GNU make 4.4.1 test suite: switches, MAKEFLAGS, sub-makes — FIXED 2026-12-08
+
+The suite run of 2026-12-08 15:10 had 991 failures; 218 of them in
+variables/MAKEFLAGS.
+
+- [x] All of GNU make's switches are accepted (`-e -i -t -q -B -I -W -o -d
+  --debug --trace --eval -E -p -L -b -m -S --no-silent --shuffle`...;
+  Getopt is case-sensitive now: -s/-S, -r/-R, -e/-E differ). The table is
+  make's own (Smak::@SWITCHES, main.c order).
+- [x] `$(MAKEFLAGS)`, `$(MFLAGS)`, `$(MAKEOVERRIDES)` as define_makeflags
+  writes them: flag letters first, then `-Ifoo -l2.5 -Onone --trace
+  --debug=b ...`, then ` -- VAR=value` (newest first, `:=` for simple ones);
+  duplicates dropped. Switches from the environment's MAKEFLAGS and
+  GNUMAKEFLAGS count as command-line ones; a makefile's `MAKEFLAGS += -k`
+  (any flavour; `?=` does nothing) acts at once, but cannot undo -k/-S,
+  -s/--no-silent, -w/--no-print-directory from the command line or the
+  environment; MAKEFLAGS is redefined after the makefiles are read (-R
+  implies -r then). It reaches $(shell) and recipes. Command-line variables
+  take every GNU form (`hello:=world`, `+=`, `?=`).
+- [x] `-e`: the environment's variables (and MAKEFLAGS) beat the
+  makefile's assignments, not `override` ones.
+- [x] `-k` keeps going in a sequential build (it stopped at the first
+  failure): the other prerequisites and goals are made, a target whose
+  prerequisite failed is not, "Target 'X' not remade because of errors."
+  for a goal.
+- [x] "No rule to make target 'b', needed by 'a'.  Stop." for a
+  prerequisite that is no target, matches no rule and is no file (smak ran
+  the recipe of `a` as if `b` were there).
+- [x] Sub-makes: `$(MAKELEVEL)`, `smak[N]:` in a sub-make's messages,
+  "Entering directory" / "Leaving directory" with -w, and by default in a
+  sub-make or under -C unless -s or --no-print-directory (printed around
+  the whole run, where make prints them around its first and last output;
+  a sub-make relaying to a job-master sends them there, in order with its
+  jobs' output). A sequential build runs `$(MAKE)` lines as real sub-makes
+  now; it used to build them in a forked copy of itself (no MAKELEVEL, no
+  MAKEFLAGS from the line, none of a sub-make's messages). `-n` and the
+  job-master still do.
+- [x] `.DELETE_ON_ERROR` (its test left a half-made `all` behind, and every
+  later test with an `all` target then found it up to date).
+- [x] Recipe lines are echoed without their leading blanks (`	  cmd`,
+  `@ cmd`).
+- [ ] **Under -j:** `-k` prints "Composite target 'all' FAILED because
+  dependency 'one' failed" instead of the failing recipe's "*** [..] Error
+  1" and "Target 'all' not remade because of errors."; a prerequisite that
+  cannot be made is not reported (the recipe runs).
+- [ ] Implicit rule search uses a pattern rule whose prerequisites neither
+  exist nor can be made (`a: b.o` with no b.c runs `cc -c b.c`: make says
+  "No rule to make target 'b.o'"); features/implicit_search, 67 cases.
+- [ ] Accepted but not acted on yet: -t, -q, -B, -I (and .INCLUDE_DIRS), -W,
+  -o, --eval, --trace, --debug/-d, -p, -L, -O, -l, --shuffle,
+  --warn-undefined-variables, -i.
+- [ ] -jN is not put into MAKEFLAGS (a GNU make under smak would run its
+  own N jobs); `MAKEFLAGS=-j8` in the environment is used by a top-level
+  smak, not by a smak under a smak (which shares its job-master).
 
 ### GNU make features missing or different (found 2026-12-07, compared with GNU make 4.4.1)
 

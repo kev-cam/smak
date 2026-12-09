@@ -39,7 +39,7 @@ check() {
         [ $j = seq ] && j=
         rm -f ran
         timeout 60 $SMAK -s $j Q=c > out 2>/dev/null; gotrc=$?
-        got=$(grep -v '^Task\|^Job\|smak: \*\*\*' out)
+        got=$(grep -v '^Task\|^Job\|smak\(\[[0-9]*\]\)\?: \*\*\*' out)
         [ $gotrc = 0 ] || [ $gotrc = 124 ] || gotrc=1
         gotran=$([ -e ran ] && echo y || echo n)
         if [ "$got" == "$want" ] && [ $gotrc = $wantrc ] && [ $gotran = $wantran ]; then

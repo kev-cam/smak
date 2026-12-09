@@ -51,9 +51,25 @@ clean:
 	${USR_SMAK_SCRIPT:-smak} -C subdir1 clean && ${USR_SMAK_SCRIPT:-smak} -C subdir2 clean && ${USR_SMAK_SCRIPT:-smak} -C subdir3 clean
 MAINMAKE
 
-# Run test - built-ins should be used, so SMAK_ASSERT_NO_SPAWN should NOT trigger
-SMAK_ASSERT_NO_SPAWN=1 ${USR_SMAK_SCRIPT:-smak} -f Makefile.builtin-test clean 2>&1
-result=$?
+# Run test - built-ins should be used under -j (the job-master forks the
+# sub-makes), so SMAK_ASSERT_NO_SPAWN should NOT trigger. A sequential
+# build runs them as real sub-makes, as GNU make does (MAKELEVEL, MAKEFLAGS,
+# "smak[1]:" messages): there the sub-makes' output is what is checked.
+case " ${USR_SMAK_OPT:-} " in
+    *" -j"[1-9]*|*" -j "[1-9]*|*" --jobs"*) parallel=1 ;;
+    *) parallel=0 ;;
+esac
+if [ $parallel = 1 ]; then
+    SMAK_ASSERT_NO_SPAWN=1 ${USR_SMAK_SCRIPT:-smak} -f Makefile.builtin-test clean 2>&1
+    result=$?
+else
+    out=$(${USR_SMAK_SCRIPT:-smak} --no-print-directory -f Makefile.builtin-test clean 2>&1)
+    result=$?
+    echo "$out"
+    for n in 1 2 3; do
+        echo "$out" | grep -qx "Cleaning subdir$n" || result=1
+    done
+fi
 
 # Cleanup
 rm -rf subdir1 subdir2 subdir3 Makefile.builtin-test

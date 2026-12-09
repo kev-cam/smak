@@ -269,6 +269,9 @@ our %MV;
 
 # Command-line variable overrides (VAR=VALUE from command line)
 our %cmd_vars;
+our @cmd_var_order;          # their order, for MAKEOVERRIDES
+our %cmd_var_simple;         # defined with :=
+our $makeoverrides_set = 0;   # the makefile assigned MAKEOVERRIDES
 
 # Goals given on the command line: $(MAKECMDGOALS) of the makefile read next
 our @cmd_goals;
@@ -341,6 +344,13 @@ our $report_mode = 0;
 our $log_fh;
 our $dry_run_mode = 0;
 our $silent_mode = 0;
+# make's recursion level ($(MAKELEVEL)) and the name its messages start
+# with: "smak", "smak[1]" in a sub-make.
+our $makelevel = 0;
+our $MKP = 'smak';
+# A sub-make relaying to a job-master sends its "Entering directory" and
+# "Leaving directory" lines there, in order with its jobs' output.
+our @dir_msgs;
 our $capture_targets;  # When set to a hashref, build_target records {deps, rule, exec_dir} per target
 our $relay_capture_mode = 0;  # When set, build_target skips fork-expand of recursive makes (child relay mode)
 our $no_builtins = 0;  # When set, dispatch loop bypasses builtin processing (for testing)
@@ -431,7 +441,7 @@ sub note_job_failure {
     $failed_job_count++;
     if ($fail_fast) {
         if ($failed_job_count >= $fail_fast) {
-            print STDERR "smak: fail-fast: aborting after $failed_job_count "
+            print STDERR "$MKP: fail-fast: aborting after $failed_job_count "
                 . "job failure(s) (threshold $fail_fast)\n";
             return 1;
         }
@@ -591,7 +601,7 @@ sub start_job_server {
         # Wait for workers to be ready
         my $workers_ready = <$job_server_socket>;
         chomp $workers_ready if defined $workers_ready;
-        die "smak: $1\n" if defined $workers_ready
+        die "$MKP: $1\n" if defined $workers_ready
                          && $workers_ready =~ /^JOBSERVER_NO_WORKERS\s*(.*)/;
         die "Job-master workers not ready\n" unless $workers_ready eq 'JOBSERVER_WORKERS_READY';
         warn "Job-master and all workers ready\n" if $ENV{SMAK_DEBUG};
@@ -601,9 +611,9 @@ sub start_job_server {
         my $ack = <$job_server_socket>;
         chomp $ack if defined $ack;
         if (!defined $ack) {
-            die "smak: Job-master connection lost during worker startup\n";
+            die "$MKP: Job-master connection lost during worker startup\n";
         } elsif ($ack =~ /^JOBSERVER_NO_WORKERS\s*(.*)/) {
-            die "smak: $1\n";
+            die "$MKP: $1\n";
         } elsif ($ack ne 'JOBSERVER_WORKERS_READY') {
             # Put it back for later processing if it wasn't the ready message
             # This shouldn't happen, but handle gracefully
@@ -716,8 +726,7 @@ sub strip_command_prefixes {
 
     # Strip leading @ (silent) or - (ignore errors) prefixes; make looks
     # past leading whitespace (`$(if $(X),\<nl>    @echo ...)` expands to one)
-    $cmd =~ s/^\s+//;
-    while ($cmd =~ s/^[@+-]//) {
+    while ($cmd =~ s/^(?:[@+-]|\s+)//) {   # blanks may come between them too
         $silent = 1 if $& eq '@';
         $ignore_errors = 1 if $& eq '-';
     }
@@ -1536,7 +1545,10 @@ sub execute_command_sequential {
         # In relay capture mode, skip in-process builds - the recursive make
         # command stays as an opaque command in the captured target's rule,
         # to be executed by workers which spawn further child relays
-        if ($ENV{SMAK_NO_BUILTINS} || $relay_capture_mode) {
+        # A sequential build runs them as sub-makes, as make does (MAKELEVEL,
+        # MAKEFLAGS, smak[N]: messages); -n and the job-master fork them here.
+        if ($ENV{SMAK_NO_BUILTINS} || $relay_capture_mode
+            || !($dry_run_mode || $job_server_socket || $in_job_server)) {
             warn "DEBUG[" . __LINE__ . "]: Skipping in-process optimization" .
                  ($relay_capture_mode ? " (relay capture mode)" : " (SMAK_NO_BUILTINS)") . "\n" if $ENV{SMAK_DEBUG};
             # Fall through to spawn subprocess
@@ -1613,7 +1625,7 @@ sub execute_command_sequential {
                     if (defined $builtin_exit) {
                         # Command was handled as built-in
                         if ($builtin_exit != 0) {
-                            $error = "smak: *** [" . err_target($target) . "] Error $builtin_exit\n";
+                            $error = "$MKP: *** [" . err_target($target) . "] Error $builtin_exit\n";
                             last;
                         }
                     } else {
@@ -1641,7 +1653,7 @@ sub execute_command_sequential {
                         $shell_exit //= marker_missing_status($?);
 
                         if ($shell_exit != 0) {
-                            $error = "smak: *** [" . err_target($target) . "] Error $shell_exit\n";
+                            $error = "$MKP: *** [" . err_target($target) . "] Error $shell_exit\n";
                             last;
                         }
                     }
@@ -1708,10 +1720,10 @@ sub execute_command_sequential {
     warn "DEBUG[" . __LINE__ . "]: Command executed, exit_code=$exit_code\n" if $ENV{SMAK_DEBUG};
 
     if ($exit_code != 0 && $ignore_errors && !$silent_mode) {   # -s hides it, as in make
-        print STDERR "smak: [" . err_target($target) . "] Error $exit_code (ignored)\n";
+        print STDERR "$MKP: [" . err_target($target) . "] Error $exit_code (ignored)\n";
     }
     if ($exit_code != 0 && !$ignore_errors) {
-        my $err_msg = "smak: *** [" . err_target($target) . "] Error $exit_code\n";
+        my $err_msg = "$MKP: *** [" . err_target($target) . "] Error $exit_code\n" . delete_on_error($target);
         # stderr only, once: the die below is printed by smak.pl
         print $log_fh $err_msg if $report_mode && $log_fh;
         chdir($old_dir) if $old_dir;
@@ -1738,12 +1750,305 @@ sub default_makefile {
 }
 
 sub set_cmd_var {
-    my ($var, $value) = @_;
+    my ($var, $value, $simple) = @_;
+    @cmd_var_order = grep { $_ ne $var } @cmd_var_order;
+    push @cmd_var_order, $var;
+    $cmd_var_simple{$var} = $simple ? 1 : 0;
     $cmd_vars{$var} = $value;
 }
 
 sub get_cmd_vars {
     return \%cmd_vars;
+}
+
+# A command-line variable definition, as GNU make takes them: VAR=value,
+# VAR:=value (also ::= and :::=), VAR+=value, VAR?=value. Returns
+# (name, value, simple) or ().
+sub cmdline_var_def {
+    my ($w) = @_;
+    return () unless $w =~ /^([^\s=:#+?!]+?)\s*(:::=|::=|:=|\+=|\?=|!=|=)(.*)$/s;
+    my ($name, $op, $value) = ($1, $2, $3);
+    return ($name, $value, ($op eq ':=' || $op eq '::=') ? 1 : 0);
+}
+
+# ---------------------------------------------------------------------------
+# GNU make's switches and $(MAKEFLAGS)
+#
+# The table is GNU make 4.4.1's (main.c switches[]) in its order, which is
+# the order MAKEFLAGS lists them in. Fields: name (letter or long name),
+# type, other long names, env (may come from MAKEFLAGS), toenv (goes into
+# MAKEFLAGS). 'off:X' switches clear flag X (-S clears -k). The command
+# line and the environment's MAKEFLAGS are origin 'cmd'; MAKEFLAGS set in a
+# makefile is origin 'file' and cannot undo -k/-S, -s/--no-silent,
+# -w/--no-print-directory given by 'cmd'.
+our @SWITCHES = (
+    ['b', 'ignore', [], 0, 0],
+    ['B', 'flag', ['always-make'], 1, 1],
+    ['d', 'flag', [], 1, 1],
+    ['e', 'flag', ['environment-overrides'], 1, 1],
+    ['E', 'list', ['eval'], 1, 0],
+    ['h', 'flag', ['help'], 0, 0],
+    ['i', 'flag', ['ignore-errors'], 1, 1],
+    ['k', 'flag', ['keep-going'], 1, 1],
+    ['L', 'flag', ['check-symlink-times'], 1, 1],
+    ['m', 'ignore', [], 0, 0],
+    ['n', 'flag', ['just-print', 'dry-run', 'recon'], 1, 1],
+    ['p', 'flag', ['print-data-base'], 1, 1],
+    ['q', 'flag', ['question'], 1, 1],
+    ['r', 'flag', ['no-builtin-rules'], 1, 1],
+    ['R', 'flag', ['no-builtin-variables'], 1, 1],
+    ['s', 'flag', ['silent', 'quiet'], 1, 1],
+    ['S', 'off:k', ['no-keep-going', 'stop'], 1, 1],
+    ['t', 'flag', ['touch'], 1, 1],
+    ['v', 'flag', ['version'], 1, 0],
+    ['w', 'flag', ['print-directory'], 1, 1],
+    ['C', 'list', ['directory'], 0, 0],
+    ['f', 'list', ['file', 'makefile'], 0, 0],
+    ['I', 'list', ['include-dir'], 1, 1],
+    ['j', 'int', ['jobs'], 1, 1],
+    ['l', 'float', ['load-average', 'max-load'], 1, 1],
+    ['o', 'list', ['old-file', 'assume-old'], 0, 0],
+    ['O', 'string', ['output-sync'], 1, 1],
+    ['W', 'list', ['what-if', 'new-file', 'assume-new'], 0, 0],
+    ['debug', 'list', [], 1, 1],
+    ['jobserver-auth', 'string', [], 1, 1],
+    ['trace', 'flag', [], 1, 1],
+    ['no-print-directory', 'off:w', [], 1, 1],
+    ['warn-undefined-variables', 'flag', [], 1, 1],
+    ['sync-mutex', 'string', [], 1, 1],
+    ['no-silent', 'off:s', [], 1, 1],
+    ['jobserver-fds', 'string', [], 1, 0],
+    ['temp-stdin', 'list', [], 0, 0],
+    ['shuffle', 'string', [], 1, 1],
+    ['jobserver-style', 'string', [], 1, 0],
+);
+# Switches whose argument may be left out, and the value it then has.
+our %SWITCH_NOARG = (j => '', l => '', O => 'target', debug => 'basic', shuffle => 'random');
+our (%SWITCH_BY_NAME, %switch, %switch_specified, %switch_origin);
+for my $s (@SWITCHES) {
+    $SWITCH_BY_NAME{$s->[0]} = $s;
+    $SWITCH_BY_NAME{$_} = $s for @{$s->[2]};
+}
+my %SWITCH_RANK = (file => 1, cmd => 2);
+
+# The value a switch sets: flags and their 'off:' twins share one key.
+sub switch_key {
+    my ($s) = @_;
+    return $s->[1] =~ /^off:(.+)$/ ? $1 : $s->[0];
+}
+
+# Is switch letter/name X on (flags) or set (others)?
+sub switch_on {
+    my ($name) = @_;
+    my $v = $switch{$name};
+    return ref $v ? scalar(@$v) : ($v // 0);
+}
+
+sub switch_value { return $switch{$_[0]}; }
+
+# Set one switch, as decode_switches does; returns 0 if it was ignored.
+sub set_switch {
+    my ($s, $arg, $origin) = @_;
+    my $key = switch_key($s);
+    my $doit = $origin eq 'cmd' || ($s->[3] && ($key !~ /^[ksw]$/ || !defined $switch_origin{$key}
+                        || $SWITCH_RANK{$origin} >= $SWITCH_RANK{$switch_origin{$key}}));
+    return 0 unless $doit;
+    $switch_specified{$s->[0]} = 1;
+    my $type = $s->[1];
+    if ($type eq 'ignore') {
+    } elsif ($type eq 'flag' || $type =~ /^off:/) {
+        $switch{$key} = $type eq 'flag' ? 1 : 0;
+        $switch_origin{$key} = $origin if $key =~ /^[ksw]$/;
+    } elsif ($type eq 'list') {
+        my $l = $switch{$key} //= [];
+        push @$l, $arg unless grep { $_ eq $arg } @$l;   # duplicates are dropped
+    } else {
+        $switch{$key} = $arg;
+    }
+    return 1;
+}
+
+# Decode GNU make switches in @words (a command line, or MAKEFLAGS split into
+# words). Returns the other words: variable definitions and goals. Unknown
+# switches: an error message for the command line (returned in $$bad),
+# ignored from MAKEFLAGS.
+sub decode_switch_words {
+    my ($words, $origin, $bad) = @_;
+    my @rest;
+    my @w = @$words;
+    while (@w) {
+        my $a = shift @w;
+        if ($a eq '--') { push @rest, @w; last; }
+        if ($a eq '-' || $a !~ /^-/) { push @rest, $a unless $a eq '-'; next; }
+        if ($a =~ /^--([^=]+)(?:=(.*))?$/s) {
+            my ($name, $val) = ($1, $2);
+            my $s = $SWITCH_BY_NAME{$name};
+            if (!$s || length($name) == 1) {
+                # a unique prefix of a long name, as getopt_long allows
+                my @m = grep { length($_) > 1 && index($_, $name) == 0 } keys %SWITCH_BY_NAME;
+                my %uniq = map { $SWITCH_BY_NAME{$_} => $SWITCH_BY_NAME{$_} } @m;
+                $s = (values %uniq)[0] if keys %uniq == 1;
+            }
+            if (!$s) { $$bad .= "unrecognized option '--$name'\n" if $bad; next; }
+            my $type = $s->[1];
+            if ($type eq 'flag' || $type =~ /^off:/ || $type eq 'ignore') {
+                set_switch($s, undef, $origin);
+            } elsif (defined $val) {
+                set_switch($s, $val, $origin);
+            } elsif (exists $SWITCH_NOARG{$s->[0]}) {
+                set_switch($s, $SWITCH_NOARG{$s->[0]}, $origin);
+            } elsif (@w) {
+                set_switch($s, shift @w, $origin);
+            } else {
+                $$bad .= "option '--$name' requires an argument\n" if $bad;
+            }
+            next;
+        }
+        # a bundle of short switches: -iks, -Ifoo, -j4
+        my $i = 1;
+        while ($i < length $a) {
+            my $c = substr($a, $i, 1);
+            my $s = $SWITCH_BY_NAME{$c};
+            if (!$s || length($s->[0]) > 1) { $$bad .= "invalid option -- '$c'\n" if $bad; $i++; next; }
+            my $type = $s->[1];
+            if ($type eq 'flag' || $type =~ /^off:/ || $type eq 'ignore') {
+                set_switch($s, undef, $origin);
+                $i++;
+                next;
+            }
+            my $rest = substr($a, $i + 1);
+            if (exists $SWITCH_NOARG{$c}) {
+                if ($rest eq '' && ($c eq 'j' || $c eq 'l') && @w && $w[0] =~ /^\d+(?:\.\d*)?$/) {
+                    $rest = shift @w;   # `-j 4`
+                }
+                set_switch($s, $rest eq '' ? $SWITCH_NOARG{$c} : $rest, $origin);
+            } elsif ($rest ne '') {
+                set_switch($s, $rest, $origin);
+            } elsif (@w) {
+                set_switch($s, shift @w, $origin);
+            } else {
+                $$bad .= "option requires an argument -- '$c'\n" if $bad;
+            }
+            last;
+        }
+    }
+    return @rest;
+}
+
+# Split a MAKEFLAGS value into words as decode_env_switches does ('\'
+# quotes the next character), with a '-' put before a first word of
+# letters.
+sub makeflags_words {
+    my ($value) = @_;
+    $value =~ s/^\s+//;
+    return () if $value eq '';
+    my @words = ('');
+    while ($value =~ /\G(?:\\(.)|([ \t]+)|(.))/gs) {
+        if (defined $2) { push @words, ''; }
+        else { $words[-1] .= defined $1 ? $1 : $3; }
+    }
+    pop @words if $words[-1] eq '';
+    $words[0] = "-$words[0]" if @words && $words[0] !~ /^-/ && $words[0] !~ /=/;
+    return @words;
+}
+
+# Decode a MAKEFLAGS value's switches; returns the words after the switches.
+sub decode_makeflags {
+    my ($value, $origin) = @_;
+    return decode_switch_words([makeflags_words($value)], $origin);
+}
+
+# A word for MAKEFLAGS: blanks and '\' escaped, '$' doubled (quote_for_env).
+sub quote_for_env {
+    my ($s) = @_;
+    $s =~ s/([\\ \t])/\\$1/g;
+    $s =~ s/\$/\$\$/g;
+    return $s;
+}
+
+# The switches part of MAKEFLAGS, as define_makeflags writes it: the
+# letters of argument-less switches first, then the others as words.
+sub makeflags_switches {
+    my (@letters, @words);
+    for my $s (@SWITCHES) {
+        next unless $s->[4];
+        my ($name, $type) = @$s;
+        my $key = switch_key($s);
+        my $short = length($name) == 1;
+        my $opt = $short ? "-$name" : "--$name";
+        if ($type eq 'flag') {
+            next unless $switch{$key};
+            if ($short) { push @letters, $name } else { push @words, $opt }
+        } elsif ($type =~ /^off:/) {
+            next unless $switch_specified{$name} && !$switch{$key};
+            if ($short) { push @letters, $name } else { push @words, $opt }
+        } elsif ($type eq 'list') {
+            for my $v (@{$switch{$key} || []}) {
+                push @words, $v eq '' ? $opt : $opt . ($short ? '' : '=') . quote_for_env($v);
+            }
+        } elsif ($type eq 'int' || $type eq 'float' || $type eq 'string') {
+            my $v = $switch{$key};
+            next unless defined $v;
+            next if $type eq 'int' && $v eq '1';
+            push @words, $v eq '' ? $opt : $opt . ($short ? '' : '=') . quote_for_env($v);
+        }
+    }
+    my $flags = join('', @letters);
+    $flags .= ' ' . join(' ', @words) if @words;
+    return $flags;   # " -Ifoo" with a leading blank when there are no letters
+}
+
+# The command-line variables as MAKEOVERRIDES lists them: newest first,
+# ':=' for simply expanded ones.
+sub makeoverrides_value {
+    my @out;
+    for my $name (reverse @cmd_var_order) {
+        next unless exists $cmd_vars{$name};
+        push @out, quote_for_env($name) . ($cmd_var_simple{$name} ? ':=' : '=')
+            . quote_for_env($cmd_vars{$name});
+    }
+    return join(' ', @out);
+}
+
+# (Re)define MFLAGS, MAKEFLAGS and MAKEOVERRIDES from the switches, and
+# MAKEFLAGS in the environment ($(shell) and recipes see it).
+sub define_makeflags {
+    my $flags = makeflags_switches();
+    $MV{MFLAGS} = $flags eq '' ? '' : $flags =~ /^ / ? substr($flags, 1) : "-$flags";
+    my $mf = $flags;
+    if (@cmd_var_order) {
+        $MV{MAKEOVERRIDES} = transform_make_vars(makeoverrides_value())
+            unless $makeoverrides_set;
+        $mf .= ' -- $(MAKEOVERRIDES)' if ($MV{MAKEOVERRIDES} // '') ne '';
+    }
+    $MV{MAKEFLAGS} = transform_make_vars($mf);
+    $ENV{MAKEFLAGS} = expand_vars('$(MAKEFLAGS)');
+    delete $ENV{MAKEFLAGS} if $ENV{MAKEFLAGS} eq '';
+    $ENV{MFLAGS} = $MV{MFLAGS};
+}
+
+# A makefile assigned MAKEFLAGS: its switches take effect now (reset_makeflags).
+sub reset_makeflags {
+    my $value = expand_vars('$(MAKEFLAGS)');
+    decode_makeflags($value, 'file');
+    define_makeflags();
+    apply_switch_modes();
+}
+
+# After the makefiles are read (main.c): -R implies -r, and MAKEFLAGS is
+# defined again from the switches (a makefile's own value is replaced).
+sub finish_makeflags {
+    $switch{r} = 1 if $switch{R};
+    define_makeflags();
+    apply_switch_modes();
+}
+
+# Make what the switches say smak's settings.
+sub apply_switch_modes {
+    $silent_mode = 1 if $switch{s};
+    $silent_mode = 0 if defined $switch{s} && !$switch{s} && $switch_specified{'no-silent'};
+    $keep_going = $switch{k} ? 1 : 0 if defined $switch{k};
+    $dry_run_mode = 1 if $switch{n};
 }
 
 # The goals of this invocation, for $(MAKECMDGOALS). Set before the makefile
@@ -1963,6 +2268,8 @@ sub relay_to_job_server {
         return undef;
     }
     warn "Child smak connected, got CHILD_READY\n" if $ENV{SMAK_DEBUG};
+    # the job-master prints the second once this sub-make's jobs are done
+    print $sock "CHILD_OUTPUT $dir_msgs[0]\nCHILD_LAST_OUTPUT $dir_msgs[1]\n" if @dir_msgs;
 
     # The jobs run in the job-master's workers, not in this process: send
     # the variables exported here and by the makes above (apply_exports),
@@ -2390,7 +2697,7 @@ sub make_message {
     our $in_parse;
     return "$parse_file:$parse_line: $text" if $in_parse && defined $parse_file && $parse_line;
     return "$recipe_loc: $text" if defined $recipe_loc;
-    return "smak: $text";
+    return "$MKP: $text";
 }
 
 # $(shell cmd) as make runs it: output with newlines turned into spaces and
@@ -2883,7 +3190,7 @@ sub expand_vars {
                 # Unknown function — do NOT leave $(content) in the text
                 # (that's the classic "iteration limit" loop). Emit empty
                 # and warn once.
-                warn "smak: unsupported make function '$func' — treating as empty\n"
+                warn "$MKP: unsupported make function '$func' — treating as empty\n"
                     unless $SmakUnknownFunc{$func}++;
                 $replacement = '';
             }
@@ -3512,7 +3819,7 @@ sub remake_missing_includes {
         my $has_rule = (exists $fixed_rule{$key} && $fixed_rule{$key} =~ /\S/)
                     || grep { pattern_rule_viable($_->[0], $_->[1]) } find_matching_patterns($name);
         if (!$has_rule) {
-            warn "smak: $path: No such file or directory\n" unless $optional;
+            warn "$MKP: $path: No such file or directory\n" unless $optional;
             next;
         }
         eval { local $job_server_socket; build_target($name) };
@@ -3665,6 +3972,9 @@ sub parse_makefile {
     # makefile's assignments override them.
     import_environment();
     $MV{MAKECMDGOALS} = "@cmd_goals" if @cmd_goals;
+    $makeoverrides_set = 0;
+    define_makeflags();   # $(MAKEFLAGS), $(MFLAGS), $(MAKEOVERRIDES)
+    $MV{MAKELEVEL} = $makelevel;
 
     open(my $fh, '<', $makefile) or die "Cannot open $makefile: $!";
 
@@ -4120,6 +4430,14 @@ sub parse_makefile {
             $save_current_rule->();
             my ($var, $op, $value) = ($1, $2, $3);
             ($op, $value) = normalize_assignment_op($op, $value);
+            # -e: the environment's variables (and MAKEFLAGS) beat the makefile's
+            next if $switch{e} && !$is_override && (exists $env_vars{$var} || $var eq 'MAKEFLAGS');
+            if ($var eq 'MAKEFLAGS') {
+                next if $op eq '?=';   # always defined
+                # `MAKEFLAGS += -k` appends to the switches, not to the variables
+                $MV{MAKEFLAGS} =~ s/ -- .*//s if $op eq '+=' && defined $MV{MAKEFLAGS};
+            }
+            $makeoverrides_set = 1 if $var eq 'MAKEOVERRIDES';
             apply_override($var, $op) if $is_override;
             # Transform $(VAR) and $X to $MV{VAR} and $MV{X}
             $value = transform_make_vars($value);
@@ -4152,6 +4470,7 @@ sub parse_makefile {
             }
 
             update_vpath_var() if $var eq 'VPATH';
+            reset_makeflags() if $var eq 'MAKEFLAGS';   # its switches act now
 
             next;
         }
@@ -4889,6 +5208,14 @@ sub parse_included_makefile {
             $save_current_rule->();
             my ($var, $op, $value) = ($1, $2, $3);
             ($op, $value) = normalize_assignment_op($op, $value);
+            # -e: the environment's variables (and MAKEFLAGS) beat the makefile's
+            next if $switch{e} && !$is_override && (exists $env_vars{$var} || $var eq 'MAKEFLAGS');
+            if ($var eq 'MAKEFLAGS') {
+                next if $op eq '?=';   # always defined
+                # `MAKEFLAGS += -k` appends to the switches, not to the variables
+                $MV{MAKEFLAGS} =~ s/ -- .*//s if $op eq '+=' && defined $MV{MAKEFLAGS};
+            }
+            $makeoverrides_set = 1 if $var eq 'MAKEOVERRIDES';
             apply_override($var, $op) if $is_override;
             $value = transform_make_vars($value);
 
@@ -4920,6 +5247,7 @@ sub parse_included_makefile {
             }
             # verilated.mk sets VPATH (`VPATH += $(VERILATOR_ROOT)/include`)
             update_vpath_var() if $var eq 'VPATH';
+            reset_makeflags() if $var eq 'MAKEFLAGS';   # its switches act now
             next;
         }
 
@@ -6655,6 +6983,31 @@ sub is_mentioned {
     return $mentioned_files{$n} ? 1 : 0;
 }
 
+# .DELETE_ON_ERROR: a target whose recipe failed after changing it (it is
+# there and its time is not the one from before the recipe) is deleted, as
+# make does: "*** Deleting file 'X'". Not .PHONY or .PRECIOUS ones.
+our %recipe_pre_mtime;
+sub file_mtime {
+    my @st = Time::HiRes::stat($_[0]);
+    return @st ? $st[9] : -1;
+}
+sub note_recipe_start {
+    my ($t) = @_;
+    $recipe_pre_mtime{$t} = file_mtime($t);
+}
+sub delete_on_error {
+    my ($t, $path, $before) = @_;
+    $path //= $t;
+    $before //= $recipe_pre_mtime{$t};
+    return '' unless defined $before;
+    return '' unless special_target_covers('.DELETE_ON_ERROR', $t, 1);
+    return '' if is_declared_phony($t) || special_target_covers('.PRECIOUS', $t, 0);
+    return '' unless -f $path;
+    return '' if file_mtime($path) == $before;
+    unlink $path or return '';
+    return "$MKP: *** Deleting file '$t'\n";
+}
+
 # Does special target $special (.SECONDARY, .PRECIOUS ...) cover $name?
 sub special_target_covers {
     my ($special, $name, $empty_means_all) = @_;
@@ -6898,7 +7251,7 @@ sub builtin_mv {
     # Perform the move operation
     use File::Copy;
     unless (move($source, $dest)) {
-        warn "smak: mv: cannot move '$source' to '$dest': $!\n";
+        warn "$MKP: mv: cannot move '$source' to '$dest': $!\n";
         return 0;
     }
 
@@ -6956,23 +7309,23 @@ sub builtin_rm {
                     use File::Path 'remove_tree';
                     remove_tree($file, {error => \my $err});
                     if (@$err && !$force) {
-                        warn "smak: rm: cannot remove '$file': $!\n";
+                        warn "$MKP: rm: cannot remove '$file': $!\n";
                         return 0 unless $force;
                     }
                 } elsif (!$force) {
-                    warn "smak: rm: cannot remove '$file': Is a directory\n";
+                    warn "$MKP: rm: cannot remove '$file': Is a directory\n";
                     return 0;
                 }
             } else {
                 unless (unlink($file)) {
                     if (!$force) {
-                        warn "smak: rm: cannot remove '$file': $!\n";
+                        warn "$MKP: rm: cannot remove '$file': $!\n";
                         return 0;
                     }
                 }
             }
         } elsif (!$force && -e $file) {
-            warn "smak: rm: cannot remove '$file': No such file or directory\n";
+            warn "$MKP: rm: cannot remove '$file': No such file or directory\n";
             return 0;
         }
     }
@@ -7053,10 +7406,28 @@ sub will_run_commands {
     return 0;
 }
 
+# -k: a target that failed, or whose prerequisite did, is not remade; one
+# that depends on it then fails too (without a message of its own).
+our %kg_failed;
+our $needed_by;   # the target whose prerequisite is being made
+our $NOT_REMADE = "\0not remade\n";
+
+# Build $t for -k: a failure's message is printed now, and false returned.
+sub keep_going_build {
+    my ($t, $visited, $depth) = @_;
+    return 1 if eval { build_target($t, $visited, $depth); 1 };
+    my $err = $@;
+    STDOUT->flush();   # what was printed before comes first, as from make
+    print STDERR $err unless $err eq $NOT_REMADE;
+    $kg_failed{$t} = 1;
+    return 0;
+}
+
 sub build_target {
     my ($target, $visited, $depth) = @_;
     $visited ||= {};
     $depth ||= 0;
+    die $NOT_REMADE if $kg_failed{$target};   # -k: it failed already
 
     # FIRST: Skip source control files entirely (prevents infinite recursion)
     # Check for ,v suffix (RCS) or other source control patterns
@@ -7685,10 +8056,21 @@ sub build_target {
 
     warn "DEBUG[" . __LINE__ . "]:   is_phony=$is_phony\n" if $ENV{SMAK_DEBUG};
 
+    # make: a prerequisite that is no target, matches no rule and is not a
+    # file (here or through VPATH) cannot be made
+    if ($depth > 0 && !$is_phony && !$matched_key && !$matched_pkey && $suffix_source eq ''
+        && ($rule // '') eq '' && !@deps && !@order_only_prereqs
+        && !exists $pseudo_deps{$key} && !$relay_capture_mode
+        && !-e $target && !-e resolve_vpath($target, '.')) {
+        die "$MKP: *** No rule to make target '$target'"
+            . (defined $needed_by ? ", needed by '$needed_by'" : '')
+            . ($keep_going ? ".\n" : ".  Stop.\n");
+    }
+
     # Warn if phony target exists as a file
     # (GNU make says nothing here; lua ships a script named `all`.)
     if ($is_phony && -e $target && ($ENV{SMAK_DEBUG} || ($ENV{SMAK_VERBOSE} // '') eq '1')) {
-        warn "smak: Warning: phony target '$target' exists as a file and will be ignored\n";
+        warn "$MKP: Warning: phony target '$target' exists as a file and will be ignored\n";
     }
 
     # If not .PHONY and target is up-to-date, handle based on rebuild_missing_intermediates setting
@@ -7727,7 +8109,7 @@ sub build_target {
                         my $has_rule = exists $fixed_rule{$dep_key} || exists $pattern_rule{$dep_key};
 
                         if ($has_rule) {
-                            warn "smak: Rebuilding missing intermediate '$dep' (even though '$target' is up-to-date)\n";
+                            warn "$MKP: Rebuilding missing intermediate '$dep' (even though '$target' is up-to-date)\n";
                             build_target($dep, $visited, $depth + 1);
                         }
                     }
@@ -7743,7 +8125,7 @@ sub build_target {
                         my $has_rule = exists $fixed_rule{$dep_key} || exists $pattern_rule{$dep_key};
 
                         if ($has_rule) {
-                            warn "smak: Note: intermediate '$dep' is missing but not rebuilt (target '$target' up-to-date, sources unchanged)\n";
+                            warn "$MKP: Note: intermediate '$dep' is missing but not rebuilt (target '$target' up-to-date, sources unchanged)\n";
                         }
                     }
                 }
@@ -7769,6 +8151,7 @@ sub build_target {
             warn "DEBUG[" . __LINE__ . "]:   Building " . scalar(@order_only_prereqs) . " order-only prerequisites...\n" if $ENV{SMAK_DEBUG};
             for my $prereq (@order_only_prereqs) {
                 warn "DEBUG[" . __LINE__ . "]:     Building order-only prerequisite: $prereq\n" if $ENV{SMAK_DEBUG};
+                local $needed_by = $target;
                 build_target($prereq, $visited, $depth + 1);
             }
         }
@@ -7783,10 +8166,25 @@ sub build_target {
         # In dry-run mode, temporarily disable job server for recursive builds
         # This ensures commands are printed locally, not submitted to job-server
         local $job_server_socket = $dry_run_mode ? undef : $job_server_socket;
+        my $dep_failed = 0;
         for my $dep (@deps) {
             warn "DEBUG[" . __LINE__ . "]:     Building dependency: $dep\n" if $ENV{SMAK_DEBUG};
             local $active_pattern_chain{$matched_pkey} = 1 if $matched_pkey;
-            build_target($dep, $visited, $depth + 1);
+            local $needed_by = $target;
+            if ($keep_going && !$job_server_socket) {
+                # -k: report the failure and go on with the other prerequisites
+                $dep_failed = 1 unless keep_going_build($dep, $visited, $depth + 1);
+            } else {
+                build_target($dep, $visited, $depth + 1);
+            }
+        }
+        if ($dep_failed) {
+            restore_target_specific_vars($tsv_saved);
+            $kg_failed{$target} = 1;
+            STDOUT->flush();
+            print STDERR "$MKP: Target '$target' not remade because of errors.\n"
+                if $depth == 0 && !$dry_run_mode && !switch_on('q');
+            die $NOT_REMADE;
         }
         warn "DEBUG[" . __LINE__ . "]:   Finished building dependencies\n" if $ENV{SMAK_DEBUG};
 
@@ -7949,6 +8347,7 @@ sub build_target {
         }
 
         local $silent_mode = 1 if is_silent_target($target);
+        note_recipe_start($target);
 
         # Under -j the job-master runs the target's whole recipe from its own
         # copy of the rules, so if any line has to go there, send the target
@@ -7996,7 +8395,7 @@ sub build_target {
                 $cmd_for_parsing =~ s/^\s+//;
             }
             my ($clean_cmd, $silent, $ignore_errors) = strip_command_prefixes($cmd_for_parsing);
-            my $display_cmd = unescape_dollars($leading_space . $clean_cmd);   # $$ is shown as $
+            my $display_cmd = unescape_dollars($clean_cmd);   # $$ is shown as $; make drops leading blanks
 
             # Handle built-in mv commands (works in both dry-run and normal mode)
             # In dry-run mode, builtin_mv skips actual work but marks as done
@@ -8117,7 +8516,7 @@ sub build_target {
                             last;
                         }
                         if ($exit != 0) {
-                            die "smak: *** [" . err_target($target) . "] Error $exit\n" unless $ignore_errors;
+                            die "$MKP: *** [" . err_target($target) . "] Error $exit\n" . delete_on_error($target) unless $ignore_errors;
                             last;  # && semantics: stop on failure
                         }
                     }
@@ -8145,14 +8544,18 @@ sub build_target {
                 # Execute the built-in rm
                 my $result = builtin_rm(@args);
                 if (!$result && !$ignore_errors) {
-                    die "smak: *** [" . err_target($target) . "] Error 1\n";
+                    die "$MKP: *** [" . err_target($target) . "] Error 1\n" . delete_on_error($target);
                 }
                 next;
             }
 
             # Check if this is a recursive make/smak invocation (both dry-run and normal mode)
             # Match: make/smak at start, or path ending in /make or /smak, followed by space or end
-            if ($normalized_cmd =~ /^(?:[\w\/.-]*\/)?(?:make|smak)(?:\.pl)?(?:\s|$)/) {
+            # A sequential build runs it as a sub-make, as make does (its own
+            # MAKELEVEL, MAKEFLAGS, smak[N]: messages, "Entering directory");
+            # -n and the job-master expand it here.
+            if (($dry_run_mode || $job_server_socket)
+                && $normalized_cmd =~ /^(?:[\w\/.-]*\/)?(?:make|smak)(?:\.pl)?(?:\s|$)/) {
                 warn "DEBUG[" . __LINE__ . "]: Detected recursive make/smak: $normalized_cmd\n" if $ENV{SMAK_DEBUG};
 
                 # Parse the make/smak command line to extract -f, -C directory, variables, and targets
@@ -8189,7 +8592,7 @@ sub build_target {
                     }
                     # A failed sub-make fails this target, as in make
                     if ($exit != 0 && !$ignore_errors) {
-                        die "smak: *** [" . err_target($target) . "] Error $exit\n";
+                        die "$MKP: *** [" . err_target($target) . "] Error $exit\n" . delete_on_error($target);
                     }
 
 
@@ -8295,7 +8698,7 @@ sub build_target {
                     waitpid($pid, 0);
                     if ($? != 0 && !$dry_run_mode) {
                         my $exit_code = $? >> 8;
-                        die "smak: *** Sub-makefile '$sub_makefile' failed (exit $exit_code)\n";
+                        die "$MKP: *** Sub-makefile '$sub_makefile' failed (exit $exit_code)\n";
                     }
                     next;
                 } else {
@@ -12936,6 +13339,16 @@ sub run_job_master {
 	print $worker "ENV_END\n";
     }
 
+    # A relaying sub-make's "Leaving directory" (CHILD_LAST_OUTPUT), by socket
+    our %child_last_output;
+    sub child_last_output {
+        our $master_socket;
+        my ($sock) = @_;
+        my $text = delete $child_last_output{$sock};
+        return unless defined $text;
+        if ($master_socket) { print $master_socket "OUTPUT $text\n"; $master_socket->flush(); }
+        else { print "$text\n"; STDOUT->flush(); }
+    }
     # What a relaying sub-make sent of its environment (CHILD_ENV), by socket
     our %child_env;
 
@@ -13116,7 +13529,7 @@ sub run_job_master {
         if ($waited > $startup_timeout && ($workers_connected > 0 || !%startup_worker_pids
                                            || $waited > 12 * $startup_timeout)) {
             if ($workers_connected > 0) {
-                warn "smak: Warning: Only $workers_connected of $num_workers workers connected, proceeding\n";
+                warn "$MKP: Warning: Only $workers_connected of $num_workers workers connected, proceeding\n";
                 last;
             }
             die "Timeout waiting for workers to connect (0 of $num_workers succeeded)\n";
@@ -13125,7 +13538,7 @@ sub run_job_master {
         while ((my $dead = waitpid(-1, WNOHANG)) > 0) {
             next unless delete $startup_worker_pids{$dead};
             my $exit = $? >> 8;
-            warn "smak: Worker process $dead exited early (status $exit)\n" if $exit != 0;
+            warn "$MKP: Worker process $dead exited early (status $exit)\n" if $exit != 0;
             $num_workers-- if $num_workers > $workers_connected;
         }
         last if $num_workers <= $workers_connected && $workers_connected > 0;
@@ -13169,7 +13582,7 @@ sub run_job_master {
         my $n = scalar @worker_assignments;
         print $master_socket "JOBSERVER_NO_WORKERS all $n worker(s) failed to start\n"
             if $master_socket;
-        die "smak: no workers available -- all $n worker(s) failed to start\n";
+        die "$MKP: no workers available -- all $n worker(s) failed to start\n";
     }
 
     vprint "All workers ready. Job-master entering listen loop.\n";
@@ -14684,7 +15097,7 @@ sub run_job_master {
                                     my $has_rule = exists $fixed_rule{$dep_key} || exists $pattern_rule{$dep_key};
 
                                     if ($has_rule) {
-                                        warn "smak: Rebuilding missing intermediate '$dep' (even though '$target' is up-to-date)\n";
+                                        warn "$MKP: Rebuilding missing intermediate '$dep' (even though '$target' is up-to-date)\n";
                                         $has_missing_intermediates = 1;
                                         # Queue the missing intermediate for building
                                         queue_target_recursive($dep, $dir, $msocket, $depth + 1, $prefix);
@@ -14714,7 +15127,7 @@ sub run_job_master {
                                     my $has_rule = exists $fixed_rule{$dep_key} || exists $pattern_rule{$dep_key};
 
                                     if ($has_rule) {
-                                        warn "smak: Note: intermediate '$dep' is missing but not rebuilt (target '$target' up-to-date, sources unchanged)\n";
+                                        warn "$MKP: Note: intermediate '$dep' is missing but not rebuilt (target '$target' up-to-date, sources unchanged)\n";
                                     }
                                 }
                             }
@@ -15063,6 +15476,7 @@ sub run_job_master {
         if (!keys %{$child_job_targets{$child_sock}} && $child_all_submitted{$child_sock}) {
             my $child_exit = $child_exit_codes{$child_sock} || 0;
             print STDERR "All child jobs complete, sending CHILD_COMPLETE $child_exit\n" if $ENV{SMAK_DEBUG};
+            child_last_output($child_sock);
             if (defined fileno($child_sock)) {
                 print $child_sock "CHILD_COMPLETE $child_exit\n";
                 $child_sock->flush();
@@ -15086,6 +15500,7 @@ sub run_job_master {
         for my $child_sock (@child_sockets) {
             next unless defined fileno($child_sock);
             # Send CHILD_COMPLETE with error so the child relay can exit
+            child_last_output($child_sock);
             print $child_sock "CHILD_COMPLETE $exit_code\n";
             $child_sock->flush();
             $select->remove($child_sock);
@@ -15635,6 +16050,7 @@ sub run_job_master {
             layer => $job->{layer} // 0,
             locs => $job->{locs},  # recipe lines' places (error messages)
             env => $job->{env},    # kept for a retry
+            pre_mtime => file_mtime($target),   # .DELETE_ON_ERROR
         };
 
         # Send task to worker with split commands for efficient execution
@@ -16865,6 +17281,7 @@ sub run_job_master {
                 layer => $job->{layer},  # Track layer for completion checking
                 locs => $job->{locs},  # recipe lines' places (error messages)
                 env => $job->{env},    # kept for a retry
+                pre_mtime => file_mtime($job->{target}),   # .DELETE_ON_ERROR
                 started => 0,
                 output => [],  # Capture output for error analysis
             };
@@ -17560,9 +17977,10 @@ sub run_job_master {
                                         $failed_targets{$comp_target} = $exit_code;
                                     }
                                     %pending_composite = ();
-                                    print STDERR "smak: *** [" . job_err_target($job) . "] Error $exit_code\n";
+                                    print STDERR "$MKP: *** [" . job_err_target($job) . "] Error $exit_code\n"
+                                    . delete_on_error($job->{target}, undef, $job->{pre_mtime});
                                     # make waits for the jobs still running before it stops
-                                    print STDERR "smak: *** Waiting for unfinished jobs....\n" if grep { $_ ne $task_id } keys %running_jobs;
+                                    print STDERR "$MKP: *** Waiting for unfinished jobs....\n" if grep { $_ ne $task_id } keys %running_jobs;
                                     fail_all_child_relays($exit_code);
                                 }
 
@@ -18805,6 +19223,12 @@ sub run_job_master {
                     # A variable of the environment this child's jobs run in
                     # (no value: not set there)
                     $child_env{$socket}{$1} = $2;
+                } elsif ($line =~ /^CHILD_LAST_OUTPUT (.*)$/) {
+                    $child_last_output{$socket} = $1;
+                } elsif ($line =~ /^CHILD_OUTPUT (.*)$/) {
+                    # the sub-make's own lines ("Entering directory")
+                    if ($master_socket) { print $master_socket "OUTPUT $1\n"; $master_socket->flush(); }
+                    else { print "$1\n"; STDOUT->flush(); }
                 } elsif ($line eq 'SUBMIT_JOB') {
                     # Child is submitting a job (protocol: target, exec_dir, DEPS N, deps, SIBLINGS N, siblings, COMMAND_LINES N, cmds)
                     # Temporarily switch to blocking for multi-line protocol read
@@ -19266,7 +19690,7 @@ sub run_job_master {
                     if (defined $exit && $exit != 0) {
                         my $shown = $qj->{target};
                         $shown =~ s{^\Q$qj->{exec_dir}\E/}{} if $qj->{exec_dir};
-                        my $msg = "smak: *** [$shown] Error $exit";
+                        my $msg = "$MKP: *** [$shown] Error $exit";
                         if ($master_socket) { print $master_socket "OUTPUT $msg\n"; $master_socket->flush(); }
                         else { print STDERR "$msg\n"; }
                     }
@@ -19330,7 +19754,7 @@ sub run_job_master {
                     if ($bf_exit_code != 0 && !$stop_requested && note_job_failure()) {
                         $stop_requested = 1;
                         @job_queue = ();
-                        print STDERR "smak: *** [$bf_target] Error $bf_exit_code\n";
+                        print STDERR "$MKP: *** [$bf_target] Error $bf_exit_code\n";
                         fail_all_child_relays($bf_exit_code);
                     }
 
@@ -19371,7 +19795,7 @@ sub run_job_master {
                     if (!$stop_requested && note_job_failure()) {
                         $stop_requested = 1;
                         @job_queue = ();
-                        print STDERR "smak: *** [$bf_target] Error $bf_exit_code\n";
+                        print STDERR "$MKP: *** [$bf_target] Error $bf_exit_code\n";
                         fail_all_child_relays($bf_exit_code);
                     }
                     check_and_send_idle("builtin_fork failure");
@@ -20238,9 +20662,10 @@ sub run_job_master {
                                     $failed_targets{$comp_target} = $exit_code;
                                 }
                                 %pending_composite = ();
-                                print STDERR "smak: *** [" . job_err_target($job) . "] Error $exit_code\n";
+                                print STDERR "$MKP: *** [" . job_err_target($job) . "] Error $exit_code\n"
+                                    . delete_on_error($job->{target}, undef, $job->{pre_mtime});
                                 # make waits for the jobs still running before it stops
-                                print STDERR "smak: *** Waiting for unfinished jobs....\n" if grep { $_ ne $task_id } keys %running_jobs;
+                                print STDERR "$MKP: *** Waiting for unfinished jobs....\n" if grep { $_ ne $task_id } keys %running_jobs;
                                 fail_all_child_relays($exit_code);
                             }
                         }

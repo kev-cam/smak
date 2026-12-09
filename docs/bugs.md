@@ -234,6 +234,14 @@ variables/MAKEFLAGS.
   others count as made; -j: the others wait for the queued one).
 - [ ] Grouped targets: a group is not remade when only another member is
   missing; `&::`; pattern groups; "grouped targets must provide a recipe".
+- [x] `target: unexport VAR = v` was not a target-specific variable (`unexport`
+  became a prerequisite); an unexported variable now leaves the recipe's
+  environment.
+- [x] Double-colon rules: only the first `t::` recipe ran; each one runs now,
+  in order.
+- [ ] Double-colon rules: each `t::` rule should run only if its own
+  prerequisites are newer, with its own $^ / $<.
+- [ ] Target-specific variable names with references (`t: VAR$(X) = v`).
 - [ ] Errors in functions inside a recursive variable name the recipe line,
   not the line where the variable was defined (as make's *expanding_var).
 - [ ] Makefiles are not remade (features/reinvoke, the last dash-f case).

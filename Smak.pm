@@ -150,7 +150,8 @@ our %pattern_meta;        # per variant, aligned with %pattern_deps: "SEQ TERMIN
 our $pattern_seq = 0;
 our %grouped_siblings;   # "mf\ttarget" => [targets of its `a b &: ...` rule]
 our %grouped_done;       # made by a group's recipe this run
-our $second_expansion = 0;   # .SECONDEXPANSION: seen (rules after it)
+our $second_expansion = 0;
+our @se_key_order;          # targets with second-expansion text, in definition order   # .SECONDEXPANSION: seen (rules after it)
 our @extra_makefiles;   # -f makefiles after the first: read after it
 our %pattern_cancelled;   # "key\tprereqs" => 1: `%.o: %.c` with no recipe (built-ins too)
 our $rule_terminal = 0;   # the rule line being read is a double-colon one
@@ -2631,8 +2632,8 @@ sub make_file_function {
 # expanded again, now that the makefile is read: with the target's own
 # variables, and $@, $<, $^, $+, $|, $* from the rules before it.
 sub apply_second_expansion {
-    for my $key (keys %fixed_deps) {
-        my $list = $fixed_deps{$key};
+    for my $key (@se_key_order) {
+        my $list = $fixed_deps{$key} or next;
         next unless grep { /^\x01SE\x01/ } @$list;
         my (undef, $target) = split /\t/, $key, 2;
         my (@new, @oo);
@@ -2754,7 +2755,7 @@ sub goal_has_rule {
 sub parse_target_var {
     my ($rhs) = @_;
     my %mod;
-    while ($rhs =~ s/^(export|override|private)\s+(?=\S)//) {
+    while ($rhs =~ s/^(export|unexport|override|private)\s+(?=\S)//) {
         my $kw = $1;
         # `export` alone, or `export = x`, is an ordinary name
         if ($rhs !~ /^[A-Za-z_.][\w.-]*\s*(?:[:?+!]|::|:::)?=/) { $rhs = "$kw $rhs"; last; }
@@ -2785,7 +2786,10 @@ sub recipe_env {
     my %names = (%env_vars, %exported_vars);
     for my $name (sort keys %names) {
         my $export = $exported_vars{$name};
-        next if defined $export && !$export;
+        if (defined $export && !$export) {   # unexported: not in the recipe's environment
+            $env{$name} = undef if exists $ENV{$name};
+            next;
+        }
         next unless $export || !is_env_value($name);
         my $internal = $cmd_vars{$name} // $MV{$name};
         my $value = defined $internal ? unescape_dollars(expand_vars(format_output($internal))) : undef;
@@ -2834,9 +2838,9 @@ sub apply_target_specific_vars {
         my ($var, $op, $value) = @{$mod}{qw(var op value)};
         # Only save the original value once per variable (first modification wins)
         $saved{$var} = exists $MV{$var} ? $MV{$var} : undef unless exists $saved{$var};
-        if ($mod->{export}) {
+        if ($mod->{export} || $mod->{unexport}) {
             $saved{"\0export"}{$var} = $exported_vars{$var} unless exists $saved{"\0export"}{$var};
-            $exported_vars{$var} = 1;
+            $exported_vars{$var} = $mod->{export} ? 1 : 0;
         }
         # A command-line value wins over the makefile's unless `override`
         next if exists $cmd_vars{$var} && !$mod->{override};
@@ -4145,6 +4149,7 @@ sub parse_makefile {
     %pattern_meta = ();
     %grouped_siblings = ();
     $second_expansion = 0;
+    @se_key_order = ();
     %pattern_cancelled = ();
     %pseudo_order_only = ();
     %multi_output_siblings = ();
@@ -4317,7 +4322,12 @@ sub parse_makefile {
 
             if ($type eq 'fixed') {
                 # Only overwrite if no rule exists or existing rule is empty (GNU make: first rule with commands wins)
-                if (!exists $fixed_rule{$key} || !defined $fixed_rule{$key} || $fixed_rule{$key} !~ /\S/) {
+                if ($rule_terminal && defined $fixed_rule{$key} && $fixed_rule{$key} =~ /\S/
+                    && defined $current_rule && $current_rule =~ /\S/) {
+                    # `t:: ...` rules each have their own recipe; they run in turn
+                    $fixed_rule{$key} .= $current_rule;
+                    push @{$rule_locs{$key}}, @current_rule_locs;
+                } elsif (!exists $fixed_rule{$key} || !defined $fixed_rule{$key} || $fixed_rule{$key} !~ /\S/) {
                     $fixed_rule{$key} = $current_rule;
                     $rule_locs{$key} = [@current_rule_locs] if @current_rule_locs;
                     # make lists the prerequisites of the rule with the recipe
@@ -4995,7 +5005,10 @@ sub parse_makefile {
                         $fixed_deps{$key} = [@deps];   # a copy: targets of one rule line must not share it
                     }
                     $grouped_siblings{$key} = [@targets] if $grouped && @targets > 1;
-                    push @{$fixed_deps{$key}}, "\x01SE\x01$se_text" if defined $se_text;
+                    if (defined $se_text) {
+                        push @se_key_order, $key unless grep { /^\x01SE\x01/ } @{$fixed_deps{$key}};
+                        push @{$fixed_deps{$key}}, "\x01SE\x01$se_text";
+                    }
                     # Store order-only prerequisites
                     if (@order_only_deps) {
                         if (exists $fixed_order_only{$key}) {
@@ -5218,7 +5231,12 @@ sub parse_included_makefile {
 
             if ($type eq 'fixed') {
                 # Only overwrite if no rule exists or existing rule is empty (GNU make: first rule with commands wins)
-                if (!exists $fixed_rule{$key} || !defined $fixed_rule{$key} || $fixed_rule{$key} !~ /\S/) {
+                if ($rule_terminal && defined $fixed_rule{$key} && $fixed_rule{$key} =~ /\S/
+                    && defined $current_rule && $current_rule =~ /\S/) {
+                    # `t:: ...` rules each have their own recipe; they run in turn
+                    $fixed_rule{$key} .= $current_rule;
+                    push @{$rule_locs{$key}}, @current_rule_locs;
+                } elsif (!exists $fixed_rule{$key} || !defined $fixed_rule{$key} || $fixed_rule{$key} !~ /\S/) {
                     $fixed_rule{$key} = $current_rule;
                     $rule_locs{$key} = [@current_rule_locs] if @current_rule_locs;
                     # make lists the prerequisites of the rule with the recipe
@@ -5755,7 +5773,10 @@ sub parse_included_makefile {
                         $fixed_deps{$key} = [@deps];   # a copy: targets of one rule line must not share it
                     }
                     $grouped_siblings{$key} = [@targets] if $grouped && @targets > 1;
-                    push @{$fixed_deps{$key}}, "\x01SE\x01$se_text" if defined $se_text;
+                    if (defined $se_text) {
+                        push @se_key_order, $key unless grep { /^\x01SE\x01/ } @{$fixed_deps{$key}};
+                        push @{$fixed_deps{$key}}, "\x01SE\x01$se_text";
+                    }
                     # Store order-only prerequisites
                     if (@order_only_deps) {
                         if (exists $fixed_order_only{$key}) {
@@ -6236,7 +6257,7 @@ sub save_state_cache {
             print $fh "        { var => " . _quote_string($mod->{var})
                      . ", op => " . _quote_string($mod->{op})
                      . ", value => " . _quote_string($mod->{value})
-                     . join('', map { $mod->{$_} ? ", $_ => 1" : '' } qw(export override private))
+                     . join('', map { $mod->{$_} ? ", $_ => 1" : '' } qw(export unexport override private))
                      . ($mod->{seq} ? ", seq => " . ($mod->{seq} + 0) : '') . " },\n";
         }
         print $fh "    ],\n";

@@ -210,6 +210,18 @@ variables/MAKEFLAGS.
   the more specific pattern wins, then definition order.
 - [ ] Under -j, "Nothing to be done for 'all'." is missing when the recipe
   that ran expands to nothing (`hello: ; $(info hi)`).
+- [x] Several -f options: only the last was read (make reads them all, in
+  order); `-f -` (makefile on standard input) was a file named '-'.
+- [x] `$(file >f,text)`, `$(file >>f,text)`, `$(file <f)` were not
+  implemented ("unsupported make function").
+- [x] `$(word)` / `$(wordlist)` took any argument (Perl warnings, wrong
+  words); make checks the numbers and stops with its messages.
+- [x] An inline recipe `t:; echo a\` + `b` lost its backslash-newline (the
+  shell got `echo a b`); a recipe line of just `@` ran an empty command
+  (sh syntax error).
+- [ ] Errors in functions inside a recursive variable name the recipe line,
+  not the line where the variable was defined (as make's *expanding_var).
+- [ ] Makefiles are not remade (features/reinvoke, the last dash-f case).
 - [ ] Only the C/C++ `%.o` built-in rules exist (no `%: %.c` link rule as a
   pattern, no f77/yacc/lex/... ones).
 - [ ] Accepted but not acted on yet: -t, -q, -B, -I (and .INCLUDE_DIRS), -W,

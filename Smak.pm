@@ -148,6 +148,7 @@ our %pattern_deps;
 our %pattern_order_only;  # Order-only prerequisites for pattern rules
 our %pattern_meta;        # per variant, aligned with %pattern_deps: "SEQ TERMINAL" (definition order; 1 for `%:: x`)
 our $pattern_seq = 0;
+our @extra_makefiles;   # -f makefiles after the first: read after it
 our %pattern_cancelled;   # "key\tprereqs" => 1: `%.o: %.c` with no recipe (built-ins too)
 our $rule_terminal = 0;   # the rule line being read is a double-colon one
 our %pseudo_rule;
@@ -2588,6 +2589,54 @@ sub implicit_search {
     return undef;
 }
 
+# A number argument of a make function, as make checks it: blanks around
+# it, an optional sign, digits; else make stops with WHAT and the value.
+sub make_file_function {
+    my ($op, @text) = @_;
+    my $stop = sub { die make_message("*** $_[0].  Stop.") . "\n" };
+    if ($op =~ /^(>>?)\s*(\S*)/) {
+        my ($mode, $nm) = ($1, $2);
+        $stop->("file: missing filename") if $nm eq '';
+        open(my $fh, $mode, $nm) or $stop->("open: $nm: $!");
+        if (@text) {
+            my $t = unescape_dollars($text[0]);
+            print $fh $t;
+            print $fh "\n" if $t eq '' || $t !~ /\n\z/;
+        }
+        close($fh) or $stop->("close: $nm: $!");
+        return '';
+    } elsif ($op =~ /^<\s*(\S*)/) {
+        my $nm = $1;
+        $stop->("file: missing filename") if $nm eq '';
+        $stop->("file: too many arguments") if @text;
+        open(my $fh, '<', $nm) or do {
+            return '' if $!{ENOENT};
+            $stop->("open: $nm: $!");
+        };
+        local $/;
+        my $c = <$fh> // '';
+        close($fh);
+        $c =~ s/\r?\n\z//;
+        $c =~ s/\$/\$\$/g;   # file text is not expanded again
+        return $c;
+    }
+    $op =~ s/^\s+//;
+    $stop->("file: invalid file operation: $op");
+}
+
+sub make_numeric {
+    my ($v, $what) = @_;
+    my $bad = $v =~ /^\s*$/ ? 'empty value'
+            : $v !~ /^\s*[-+]?\d+\s*$/ ? "'$v'" : undef;
+    if (!defined $bad) {
+        (my $n = $v) =~ s/^\s+|\s+$//g;
+        $n =~ s/^\+//;
+        return $n + 0 if length($n =~ s/^-//r) < 19 || ($n =~ s/^-//r) le '9223372036854775807' && length($n =~ s/^-//r) == 19;
+        $bad = "'$v' out of range";
+    }
+    die make_message("*** $what: $bad.  Stop.") . "\n";
+}
+
 sub find_matching_patterns {
     my ($target) = @_;
     my @matches;
@@ -2978,13 +3027,14 @@ sub expand_vars {
                     words firstword lastword dir notdir suffix basename realpath
                     abspath eval value origin flavor)),
                 map({ $_ => 2 } qw(filter filter-out findstring addsuffix
-                    addprefix join word)),
+                    addprefix join word file)),
                 map({ $_ => 3 } qw(subst patsubst wordlist foreach if)),
             );
             if (my $n = $nargs{$func}) {
                 splice(@args, $n - 1, @args - $n + 1, join(',', @args[$n - 1 .. $#args]))
                     if @args > $n;
             }
+            push @args, '' if $func eq 'file' && @args == 1 && $args_str =~ /,\s*$/;   # `$(file >f,)`: empty text
 
             # Strip leading whitespace from the FIRST argument only
             # (the space between the function name and first arg).
@@ -3103,15 +3153,21 @@ sub expand_vars {
                 # $(word n,text)
                 if (@args >= 2) {
                     my ($n, $text) = @args;
+                    $n = make_numeric($n, "invalid first argument to 'word' function");
+                    die make_message("*** first argument to 'word' function must be greater than 0.  Stop.") . "\n" if $n < 1;
                     my @words = split ' ', $text;
-                    $replacement = $words[$n - 1] || '';
+                    $replacement = $words[$n - 1] // '';
                 }
             } elsif ($func eq 'wordlist') {
                 # $(wordlist s,e,text)
                 if (@args >= 3) {
                     my ($s, $e, $text) = @args;
+                    $s = make_numeric($s, "invalid first argument to 'wordlist' function");
+                    $e = make_numeric($e, "invalid second argument to 'wordlist' function");
+                    die make_message("*** invalid first argument to 'wordlist' function: '$s'.  Stop.") . "\n" if $s < 1;
+                    die make_message("*** invalid second argument to 'wordlist' function: '$e'.  Stop.") . "\n" if $e < 0;
                     my @words = split ' ', $text;
-                    my @result = @words[($s-1)..($e-1)];
+                    my @result = $e >= $s ? @words[($s-1)..($e-1)] : ();
                     $replacement = join(' ', grep defined, @result);
                 }
             } elsif ($func eq 'words') {
@@ -3294,6 +3350,10 @@ sub expand_vars {
                 # stays up.
                 $parse_side_effects = 1;
                 die make_message('*** ' . unescape_dollars(join(',', @args)) . '.  Stop.') . "\n";
+            } elsif ($func eq 'file') {
+                # $(file >f,text) $(file >>f,text) $(file <f), as make
+                $parse_side_effects = 1;
+                $replacement = make_file_function(@args);
             } elsif ($func eq 'warning') {
                 $parse_side_effects = 1;
                 warn make_message(unescape_dollars(join(',', @args))) . "\n";
@@ -4258,12 +4318,14 @@ sub parse_makefile {
         # A tab starts a recipe line only inside a rule context (GNU make);
         # elsewhere (e.g. indented assignments in ifeq blocks) it is make syntax.
         my $is_recipe_line = $line =~ /^\t/ && (@current_targets || @current_suffix_targets);
+        # `target: prereqs ; recipe \` continues its inline recipe, the same
+        my $inline_recipe_line = !$is_recipe_line && $line =~ /^[^\t=#][^=#]*?[^:=\s]\s*::?(?!=)[^=#]*?;/;
         while ($line =~ /\\$/) {
             $line =~ s/\\$//;
             my $next = $read_line->();
             last unless defined $next;
             chomp $next;
-            if ($is_recipe_line && !open_make_ref($line)) {
+            if (($is_recipe_line || $inline_recipe_line) && !open_make_ref($line)) {
                 # make keeps a recipe's backslash-newline for the shell (and
                 # its echo), dropping one recipe tab from the next line
                 $next =~ s/^\t//;
@@ -4959,6 +5021,16 @@ sub parse_makefile {
     # Save the last rule if any
     $save_current_rule->();
 
+    # make reads several -f makefiles one after another, as one
+    for my $extra (@extra_makefiles) {
+        record_parsed_file($extra);
+        $parse_side_effects = 1;   # the cache knows only the first one
+        $MV{MAKEFILE_LIST} .= " $extra";
+        my $saved_makefile = $makefile;
+        parse_included_makefile($extra);
+        $makefile = $saved_makefile;
+    }
+
     # Add built-in pattern rules for compilation if not already defined (like GNU make)
     # Multiple rules can now be defined for the same target pattern
     {
@@ -5126,12 +5198,14 @@ sub parse_included_makefile {
         # A tab starts a recipe line only inside a rule context (GNU make);
         # elsewhere (e.g. indented assignments in ifeq blocks) it is make syntax.
         my $is_recipe_line = $line =~ /^\t/ && (@current_targets || @current_suffix_targets);
+        # `target: prereqs ; recipe \` continues its inline recipe, the same
+        my $inline_recipe_line = !$is_recipe_line && $line =~ /^[^\t=#][^=#]*?[^:=\s]\s*::?(?!=)[^=#]*?;/;
         while ($line =~ /\\$/) {
             $line =~ s/\\$//;
             my $next = $read_line->();
             last unless defined $next;
             chomp $next;
-            if ($is_recipe_line && !open_make_ref($line)) {
+            if (($is_recipe_line || $inline_recipe_line) && !open_make_ref($line)) {
                 # make keeps a recipe's backslash-newline for the shell (and
                 # its echo), dropping one recipe tab from the next line
                 $next =~ s/^\t//;
@@ -8418,6 +8492,7 @@ sub build_target {
             }
             my ($clean_cmd, $silent, $ignore_errors) = strip_command_prefixes($cmd_for_parsing);
             my $display_cmd = unescape_dollars($clean_cmd);   # $$ is shown as $; make drops leading blanks
+            if ($clean_cmd !~ /\S/) { $commands_started--; next }   # a line of just `@` / `-`: nothing runs
 
             # Handle built-in mv commands (works in both dry-run and normal mode)
             # In dry-run mode, builtin_mv skips actual work but marks as done

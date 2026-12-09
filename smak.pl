@@ -517,8 +517,9 @@ delete $ENV{GNUMAKEFLAGS};
 # Parse command-line options (override environment)
 my $scanner_paths;
 $record_switches = 1;
+my @makefile_opts;   # every -f: make reads them all, in order
 GetOptions(
-    'f|file|makefile=s' => \$makefile,
+    'f|file|makefile=s' => sub { push @makefile_opts, "$_[1]" },
     'C|directory=s' => \$directory,
     'Kd|Kdebug' => \$debug,
     'h|help|Kh|Khelp' => \$help,
@@ -684,6 +685,31 @@ END {
     }
 }
 
+# -f - is the makefile on standard input (once); several -f are read in turn
+if (@makefile_opts) {
+    if ((grep { $_ eq '-' } @makefile_opts) > 1) {
+        print STDERR "$Smak::MKP: *** Makefile from standard input specified twice.  Stop.\n";
+        exit 2;
+    }
+    for my $mf (@makefile_opts) {
+        next unless $mf eq '-';
+        require File::Temp;
+        my ($tfh, $tname) = File::Temp::tempfile('smakXXXXXX', TMPDIR => 1, UNLINK => 1);
+        local $/;
+        my $text = <STDIN>;
+        print $tfh $text if defined $text;
+        close($tfh);
+        $mf = $tname;
+    }
+    $makefile = shift @makefile_opts;
+    @Smak::extra_makefiles = @makefile_opts;
+    for my $mf (@makefile_opts) {
+        next if -e $mf;
+        print STDERR "$Smak::MKP: $mf: No such file or directory\n",
+                     "$Smak::MKP: *** No rule to make target '$mf'.  Stop.\n";
+        exit 2;
+    }
+}
 # GNU make looks for GNUmakefile, makefile and Makefile, in that order.
 my $makefile_given = defined $makefile;
 $makefile //= (grep { -f $_ } qw(GNUmakefile makefile Makefile))[0] // 'Makefile';

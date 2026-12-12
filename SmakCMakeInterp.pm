@@ -3089,10 +3089,14 @@ $builtins{'cmake_parse_arguments'} = sub {
         @vals = split /;/, $argn;
     }
 
-    # Initialize all output vars to empty so the "not set" check works
-    $scope->{vars}{"${prefix}_${_}"} = '' for @opts;
-    $scope->{vars}{"${prefix}_${_}"} = '' for @one;
-    $scope->{vars}{"${prefix}_${_}"} = '' for @multi;
+    # As cmake: options are TRUE or FALSE; a one- or multi-value keyword
+    # that is not given leaves its variable undefined (a value from an
+    # earlier call in the same scope, a macro's, goes), so that
+    # if(DEFINED <prefix>_<kw>) is false.  (CMakePackageConfigHelpers'
+    # configure_package_config_file stopped with "INSTALL_PREFIX must be an
+    # absolute path" when INSTALL_PREFIX was not given.)
+    $scope->{vars}{"${prefix}_${_}"} = 'FALSE' for @opts;
+    delete $scope->{vars}{"${prefix}_${_}"} for @one, @multi;
     my @unparsed;
     my @keywords_missing_values;
 
@@ -3142,8 +3146,12 @@ $builtins{'cmake_parse_arguments'} = sub {
         }
     }
     $commit->();
-    $scope->{vars}{"${prefix}_UNPARSED_ARGUMENTS"} = join(';', @unparsed);
-    $scope->{vars}{"${prefix}_KEYWORDS_MISSING_VALUES"} = join(';', @keywords_missing_values);
+    # undefined when empty, as in cmake
+    for (["UNPARSED_ARGUMENTS", \@unparsed], ["KEYWORDS_MISSING_VALUES", \@keywords_missing_values]) {
+        my ($k, $l) = @$_;
+        if (@$l) { $scope->{vars}{"${prefix}_$k"} = join(';', @$l); }
+        else     { delete $scope->{vars}{"${prefix}_$k"}; }
+    }
 };
 $builtins{'cmake_print_variables'} = sub { };
 $builtins{'cmake_print_properties'} = sub { };
@@ -4705,6 +4713,9 @@ sub interpret_project {
     $root_scope->{vars}{CMAKE_CURRENT_LIST_FILE} = "$source_dir/CMakeLists.txt";
     # Version string of our pretend cmake
     $root_scope->{vars}{CMAKE_VERSION} = '3.31.4';
+    # The cmake whose modules include() reads: its templates (CPack's,
+    # BasicConfigVersion-<COMPATIBILITY>.cmake.in) are found from here
+    { require Cwd; my $r = dirname(_cmake_modules_dir()); $root_scope->{vars}{CMAKE_ROOT} = Cwd::abs_path($r) // $r; }
     $root_scope->{vars}{CMAKE_MAJOR_VERSION} = 3;
     $root_scope->{vars}{CMAKE_MINOR_VERSION} = 31;
     $root_scope->{vars}{CMAKE_PATCH_VERSION} = 4;
@@ -4795,6 +4806,9 @@ sub run_script {
     $root_scope->{vars}{CMAKE_CURRENT_LIST_DIR}  = $script_dir;
     $root_scope->{vars}{CMAKE_CURRENT_LIST_FILE} = $script_file;
     $root_scope->{vars}{CMAKE_VERSION} = '3.31.4';
+    # The cmake whose modules include() reads: its templates (CPack's,
+    # BasicConfigVersion-<COMPATIBILITY>.cmake.in) are found from here
+    { require Cwd; my $r = dirname(_cmake_modules_dir()); $root_scope->{vars}{CMAKE_ROOT} = Cwd::abs_path($r) // $r; }
     for my $k (sort keys %$cli_defines) {
         $root_scope->{vars}{$k} = $cli_defines->{$k};
     }

@@ -1278,8 +1278,16 @@ if (defined $scanner_paths) {
 # that cause quoting/substitution issues).
 # A build directory configured by smak's CMake interpreter is configured
 # again when a CMake input it read has changed
-SmakCMakeInterp::reconfigure_if_stale('.');
-if (SmakCMake::is_cmake_build_dir('.')) {
+# Read as make reads them: a makefile named with -f that is not one of the
+# project's (the top Makefile, CMakeFiles/Makefile2), and the makefiles of
+# CMake's try_compile scratch projects (which have a CMakeCache.txt too;
+# cmake runs `$(MAKE) -f Makefile cmTC_*/fast` there, and that Makefile
+# runs `$(MAKE) -f CMakeFiles/cmTC_*.dir/build.make ...`).
+my $cmake_try_compile = do { require Cwd; (Cwd::getcwd() // '') =~ m{/CMakeFiles/(?:CMakeScratch/TryCompile-[^/]+|CMakeTmp)$} };
+my $cmake_project_makefile = !$cmake_try_compile && (!$makefile_given
+    || $makefile =~ m{^(?:\./)?(?:Makefile|makefile|GNUmakefile|CMakeFiles/Makefile2)$});
+SmakCMakeInterp::reconfigure_if_stale('.') if $cmake_project_makefile;
+if ($cmake_project_makefile && SmakCMake::is_cmake_build_dir('.')) {
     print "SmakCMake: detected CMake build directory\n" unless $silent;
     $Smak::makefile = $makefile;
     SmakCMake::try_cmake_project('.', \%Smak::fixed_deps, \%Smak::fixed_rule,

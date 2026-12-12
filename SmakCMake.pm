@@ -468,6 +468,21 @@ sub generate_smak_rules {
         }
     }
 
+    # Target names, as the generated Makefile has them: `make xycecinterface`
+    # builds utils/XyceCInterface/libxycecinterface.so.  (<name>/fast, which
+    # in cmake's Makefile leaves out the targets <name> depends on, builds
+    # them here too: they are up to date or needed.)
+    for my $name (sort keys %target_output) {
+        my $output = $target_output{$name};
+        for my $alias ($name, "$name/fast") {
+            next if $alias eq $output;
+            my $dep_key = "$makefile_key\t$alias";
+            next if exists $fixed_rule->{$dep_key} || exists $fixed_deps->{$dep_key};
+            $fixed_deps->{$dep_key} = [$output];
+            $fixed_rule->{$dep_key} = '';
+        }
+    }
+
     # CMake's special targets.  The generated Makefile provides these on top
     # of the per-target build rules; reading the metadata instead of the
     # Makefile lost them, so `smak install` silently did nothing (Trilinos

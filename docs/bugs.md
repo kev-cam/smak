@@ -331,8 +331,10 @@ real cmake, which configures it. What is left for the interpreter itself:
 - [ ] **`get_directory_property` unknown** (`fem/src/CMakeLists.txt:94`).
 - [ ] **`find_package(BLAS)` / `find_package(LAPACK)` REQUIRED not found** with
   `BLA_VENDOR=OpenBLAS` and libopenblas-dev installed; cmake's FindBLAS finds it.
-- [ ] **`configure_file: cannot read /Modules/DartConfiguration.tcl.in`**:
+- [x] **`configure_file: cannot read /Modules/DartConfiguration.tcl.in`**:
   `CMAKE_ROOT` is empty when `include(CTest)` reaches CTestTargets.cmake.
+  Fixed 2026-12-12 (see "Xyce, configured fresh" below): `CMAKE_ROOT` is the
+  cmake whose modules include() reads.
 - [ ] **find_package module mode does not set `CMAKE_CURRENT_LIST_DIR`/`_FILE`**
   for the Find module (config mode does), so a module that includes a sibling
   through `${CMAKE_CURRENT_LIST_DIR}` resolves it against the caller.
@@ -341,6 +343,38 @@ real cmake, which configures it. What is left for the interpreter itself:
 - **Repro:** `git clone --depth 1 -b release-26.2 https://github.com/ElmerCSC/elmerfem`,
   then `perl smak.pl -cmake-interp-only -S elmerfem -B build <options above>`;
   add `SMAK_CMAKE_DEBUG=1` for the unknown commands with their locations.
+
+### Xyce, configured fresh (2026-12-12)
+
+A fresh `smak -cmake` of Xyce (/usr/local/src/xyce, Release-7.10.0-229) counted
+3 configure errors and fell back to real cmake, whose try_compile then failed
+with smak as its make program. Fixed, test `test/test_cmake_package_helpers.sh`:
+
+- [x] `CMAKE_ROOT` was never set: `write_basic_package_version_file(...
+  COMPATIBILITY AnyNewerVersion)` found no `BasicConfigVersion-*.cmake.in`
+  ("Bad COMPATIBILITY value"), `include(CPack)` no `Templates/CPack.*.txt`.
+- [x] `cmake_parse_arguments` defined every keyword (as `''`); cmake leaves a
+  one- or multi-value keyword that is not given undefined, options FALSE, and
+  `_UNPARSED_ARGUMENTS`/`_KEYWORDS_MISSING_VALUES` undefined when empty.
+  `configure_package_config_file` stopped with "INSTALL_PREFIX must be an
+  absolute path" (`if(DEFINED CCF_INSTALL_PREFIX)`).
+- [x] An explicit `-f FILE` in a CMake build directory was ignored (the
+  metadata path was taken whatever the makefile); now only the project's own
+  `Makefile`/`CMakeFiles/Makefile2` take it, and try_compile scratch projects
+  (`CMakeFiles/CMakeScratch/TryCompile-*`, `CMakeFiles/CMakeTmp`) are read as
+  plain makefiles (`smak -f Makefile cmTC_*/fast`, then `-f .../build.make`).
+- [x] Targets by name: `smak xycecinterface` / `smak <name>/fast` had no rule
+  (rules are keyed by output file). `<name>/fast` builds the targets `<name>`
+  depends on too (cmake's leaves them out).
+
+Open:
+
+- [ ] **`set_source_files_properties` unknown** (reported as an unknown
+  command; the configure succeeds). Per-source COMPILE_DEFINITIONS /
+  COMPILE_OPTIONS / INCLUDE_DIRECTORIES are dropped, and with them the
+  `DIRECTORY`/`TARGET_DIRECTORY` scoping (a property set in a subdirectory
+  reaches a target defined above it only with `TARGET_DIRECTORY`). Xyce's
+  libsvcd integration was written around it (target-wide define, pragmas).
 
 <!-- The next four were found on 2026-12-01 by a review of xpra-tools b90ade4
      (its top Makefile now runs $(MAKE) -C xpra-view), and reproduced on

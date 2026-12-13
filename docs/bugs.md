@@ -365,7 +365,22 @@ with smak as its make program. Fixed, test `test/test_cmake_package_helpers.sh`:
   plain makefiles (`smak -f Makefile cmTC_*/fast`, then `-f .../build.make`).
 - [x] Targets by name: `smak xycecinterface` / `smak <name>/fast` had no rule
   (rules are keyed by output file). `<name>/fast` builds the targets `<name>`
-  depends on too (cmake's leaves them out).
+  depends on too (cmake's leaves them out): fixed below.
+
+- [x] **`<name>/fast` built the targets `<name>` links** (fixed 2026-12-13,
+  test `test/test_cmake_fast_target.sh`).  Now as cmake's `$(MAKE) -f
+  CMakeFiles/<name>.dir/build.make CMakeFiles/<name>.dir/build`: the
+  target's objects, then the link when the output is missing or older than
+  an object, `link.txt` or a linked target's output; a missing linked
+  output stops it ("No rule to make target 'libbase.a', needed by
+  'libmid.so'"), it is not made.  Found with it, in real-cmake trees:
+  cmake >= 3.27 lists the link's depfile in DependInfo (`"" "app" "gcc"
+  "./link.d"`), which SmakCMake took for an object, so every output was a
+  prerequisite of itself (and OpenROAD's `bin/openroad` got a compile of no
+  source as its rule); a custom command's DEPFILE entry (`"" out "custom"
+  depfile`) made the same bogus compile the rule for a SWIG wrapper.  Both
+  are skipped now.  A RUNTIME_OUTPUT_DIRECTORY output is keyed
+  `bin/openroad`, not `src/../bin/openroad`.
 
 - [x] **Source file properties** (fixed 2026-12-13, test
   `test/test_cmake_source_properties.sh`).  `set_source_files_properties`
@@ -391,8 +406,19 @@ with smak as its make program. Fixed, test `test/test_cmake_package_helpers.sh`:
 
 Open:
 
-- [ ] `<name>/fast` builds the targets `<name>` depends on too (cmake's
-  leaves them out).
+- [ ] **Custom commands in real-cmake trees are never run** (found
+  2026-12-13).  SmakCMake makes rules only for compiles and links, so an
+  `add_custom_command` output (OpenROAD's `ord-tclInitVar.cc`, its SWIG
+  `*_wrap.cxx`) has no rule: a tree cmake has not built once fails with "No
+  rule to make target", and an edited input (`.tcl`, `.i`) leaves the output
+  stale.  The interpreter's trees are not affected (it writes its own
+  rules).  Tried: a rule per custom block of build.make running `$(MAKE) -B
+  -f <dir>/build.make <out>` (what cmake's Makefile2 does), keyed by the
+  relative and the absolute path, with the DEPFILE's files as
+  prerequisites.  A clean build worked, but (1) the sub-make ignored `-B`
+  ("'dep.c' is up to date" after a file only the DEPFILE names changed), (2)
+  the two keys ran it twice, (3) `smak -j4` hung with the sub-make's
+  workers idle.  Not committed; each of the three is a bug of its own.
 
 <!-- The next four were found on 2026-12-01 by a review of xpra-tools b90ade4
      (its top Makefile now runs $(MAKE) -C xpra-view), and reproduced on

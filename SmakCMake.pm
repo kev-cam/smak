@@ -293,6 +293,13 @@ sub parse_depend_info {
             if ($in_deps && @fields >= 4) {
                 # New format: src obj compiler depfile
                 my ($src, $obj, $compiler, $depfile) = @fields;
+                # cmake >= 3.27 lists the link's own depfile here too, with
+                # no source ("" "app" "gcc" "CMakeFiles/app.dir/link.d"):
+                # not an object (it made the output a prerequisite of
+                # itself).  Nor is a custom command's DEPFILE ("" out
+                # "custom" depfile): it made the output's rule a compile of
+                # no source
+                next if $src eq '';
                 push @{$target->{sources}}, {
                     src     => $src,
                     obj     => $obj,
@@ -485,6 +492,8 @@ sub generate_smak_rules {
             if ($output) {
                 # Qualify output with rel_dir, objects are already build_dir-relative
                 my $qualified_output = $rel_dir ne '.' ? "$rel_dir/$output" : $output;
+                # src/../bin/openroad is bin/openroad (RUNTIME_OUTPUT_DIRECTORY)
+                1 while $qualified_output =~ s{(^|/)(?!\.\.(?:/|$))[^/]+/\.\.(?:/|$)}{$1};
                 $target_output{$name} = $qualified_output;
 
                 my $dep_key = "$makefile_key\t$qualified_output";
@@ -537,17 +546,50 @@ sub generate_smak_rules {
     }
 
     # Target names, as the generated Makefile has them: `make xycecinterface`
-    # builds utils/XyceCInterface/libxycecinterface.so.  (<name>/fast, which
-    # in cmake's Makefile leaves out the targets <name> depends on, builds
-    # them here too: they are up to date or needed.)
+    # builds utils/XyceCInterface/libxycecinterface.so with the targets it
+    # depends on.  <name>/fast builds the target alone, as cmake's
+    # `$(MAKE) -f CMakeFiles/<name>.dir/build.make CMakeFiles/<name>.dir/build`
+    # does: its objects, then the link when the output is missing or older
+    # than a file of its own (objects, link.txt) or another target's output
+    # it links.  Those other outputs are not made: a missing one stops it,
+    # as make stops ("No rule to make target").  The objects are found by
+    # find in the target's directory, not listed: one shell argument holds
+    # at most 128K.
+    my $sq = sub { my $s = shift; $s =~ s/'/'\\''/g; "'$s'" };
     for my $name (sort keys %target_output) {
         my $output = $target_output{$name};
+        my $out_key = "$makefile_key\t$output";
         for my $alias ($name, "$name/fast") {
             next if $alias eq $output;
             my $dep_key = "$makefile_key\t$alias";
             next if exists $fixed_rule->{$dep_key} || exists $fixed_deps->{$dep_key};
-            $fixed_deps->{$dep_key} = [$output];
-            $fixed_rule->{$dep_key} = '';
+            my $tdir = $targets->{$name}{dir} // '';
+            if ($alias eq $name || !defined $fixed_rule->{$out_key} || $tdir eq '') {
+                $fixed_deps->{$dep_key} = [$output];
+                $fixed_rule->{$dep_key} = '';
+                next;
+            }
+            (my $tdir_rel = $tdir) =~ s{^\Q$build_dir\E/}{};
+            my $own = sub { index($_[0], "$tdir_rel/") == 0 || index($_[0], "$tdir/") == 0 };
+            my @all = @{$fixed_deps->{$out_key} // []};
+            my @objs = grep { $own->($_) } @all;
+            my @other = grep { !$own->($_) } @all;
+            my $o = $sq->($output);
+            # (no '$' of its own: smak does not take '$$' out of these rules)
+            my $recipe = '@';
+            $recipe .= join('', map {
+                    "[ -e " . $sq->($_) . " ] || { echo "
+                    . $sq->("smak: *** No rule to make target '$_', needed by '$output'.  Stop.")
+                    . " >&2; exit 2; }; " } @other);
+            $recipe .= "if [ ! -e $o ]"
+                . join('', map { " || [ " . $sq->($_) . " -nt $o ]" } @other)
+                . " || [ -n \"`find -H " . $sq->($tdir_rel) . " -newer $o -type f"
+                . " \\( -name '*.o' -o -name '*.obj' -o -name link.txt \\) -print -quit`\" ]; then "
+                . join(' && ', map { "printf '%s\\n' " . $sq->($_) . " && ( $_ )" }
+                                   grep { /\S/ } split /\n/, $fixed_rule->{$out_key})
+                . '; fi';
+            $fixed_deps->{$dep_key} = \@objs;
+            $fixed_rule->{$dep_key} = $recipe;
         }
     }
 

@@ -16,6 +16,7 @@ package SmakCMake;
 
 use strict;
 use warnings;
+no warnings "once";   # %Smak::pseudo_deps, %Smak::fixed_order_only (Smak.pm has them)
 use File::Find;
 use File::Basename;
 use Cwd 'abs_path';
@@ -97,9 +98,13 @@ sub parse_makefile2 {
 
     my %target_deps;  # raw: "kokkoscore.dir/all" => ["dep.dir/all", ...]
     my %all_deps;     # top-level "all" deps
+    my %all_edges;    # all / <dir>/all -> what it makes: <dir>/all, <t>.dir/all
 
     while (<$fh>) {
         chomp;
+        if (m{^((?:\S+/)?all):\s*(\S+)\s*$} && $1 !~ m{\.dir/all$}) {
+            push @{$all_edges{$1}}, $2;
+        }
         # [dir/]CMakeFiles/target.dir/all: [dir/]CMakeFiles/dep.dir/all ...
         # (top-level targets have no dir prefix; names may contain - and .)
         if (m{^(?:\S+/)?CMakeFiles/([^/\s]+)\.dir/all:\s*(.*?)\s*$}) {
@@ -120,6 +125,18 @@ sub parse_makefile2 {
 
     $info->{target_deps} = \%target_deps;
     $info->{all_deps_raw} = \%all_deps;
+    # the targets in ALL (an EXCLUDE_FROM_ALL directory or target is not
+    # reached from the top `all`)
+    my (%in_all, %seen);
+    my @q = ('all');
+    while (defined(my $n = shift @q)) {
+        next if $seen{$n}++;
+        for my $m (@{$all_edges{$n} || []}) {
+            if ($m =~ m{(?:^|/)CMakeFiles/([^/\s]+)\.dir/all$}) { $in_all{$1} = 1 }
+            else { push @q, $m }
+        }
+    }
+    $info->{in_all} = \%in_all;
 }
 
 # Find all CMakeFiles/<target>.dir/ directories and parse their metadata.
@@ -215,8 +232,28 @@ sub parse_build_make {
     my ($file, $target, $build_dir) = @_;
     open(my $fh, '<', $file) or return;
     my %src_of;   # object -> its source (to leave the source out of obj_deps)
+    # add_custom_command / add_custom_target rules: every rule block that is
+    # not a compile, preprocess, link or one of cmake's own (build, clean,
+    # depend, codegen, compiler_depend.ts), with build.make's variables
+    my %vars;
+    my %phony;
+    my @blocks;                         # [target, [deps], [recipe lines]]
+    my $blk;
     while (my $line = <$fh>) {
         chomp $line;
+        if ($line =~ /^(\w+) = (.*)$/) {
+            $vars{$1} = $2;
+        } elsif ($line =~ /^\.PHONY : (.*)$/) {
+            $phony{$_} = 1 for split ' ', $1;
+        } elsif ($line =~ /^([^\s:#=%.][^\s:=]*):\s*(\S*)\s*$/) {
+            $blk = undef if $blk && ($blk->[0] ne $1 || @{$blk->[2]});
+            push @blocks, ($blk = [$1, [], []]) unless $blk;
+            push @{$blk->[1]}, $2 if $2 ne '';
+        } elsif ($line =~ /^\t(.*)$/) {
+            push @{$blk->[2]}, $1 if $blk;
+        } else {
+            $blk = undef;
+        }
         if ($line =~ /^(\S+\.o(?:bj)?):\s+(\S+)\s*$/) {
             my ($obj, $dep) = ($1, $2);
             next if $dep =~ m{(?:^|/)(?:flags\.make|build\.make|depend\.make|compiler_depend\.(?:ts|make))$};
@@ -248,6 +285,36 @@ sub parse_build_make {
         };
     }
     close $fh;
+    my $own = qr{(?:^|/)(?:flags\.make|build\.make|depend\.make|compiler_depend\.(?:ts|make)|link\.txt)$};
+    for my $b (@blocks) {
+        my ($t, $deps, $cmds) = @$b;
+        my @deps = grep { !/$own/ } @$deps;
+        if ($t =~ m{(?:^|/)CMakeFiles/[^/]+\.dir/depend$}) {
+            # what cmake makes before the target's objects
+            $target->{pre} = [@deps];
+            next;
+        }
+        next if $t =~ m{(?:^|/)CMakeFiles/[^/]+\.dir/(?:build|clean|codegen|requires|compiler_depend\.ts)$}
+             || $t =~ /\.o(?:bj)?$/ || grep({ $_ eq 'cmake_force' } @$deps)
+             || grep { /\$\(\w+_DEFINES\)|cmake_link_script|cmake_depends/ } @$cmds;
+        if ($phony{$t}) {
+            # add_custom_target's name: what it makes
+            $target->{utility_deps} = [@deps] if $t eq $target->{name};
+            next;
+        }
+        my @recipe;
+        for my $c (@$cmds) {
+            if ($c =~ /^\@?\$\(CMAKE_COMMAND\) -E cmake_echo_color\b.*"([^"]*)"\s*$/) {
+                (my $m = $1) =~ s/'/'\\''/g;
+                push @recipe, "\@echo '$m'";
+                next;
+            }
+            $c =~ s/\$\$/\x00DOLLAR\x00/g;   # a $ for the shell, as smak's parser keeps it
+            $c =~ s/\$\((\w+)\)/exists $vars{$1} ? $vars{$1} : "\$($1)"/ge;
+            push @recipe, $c;
+        }
+        push @{$target->{custom}}, { out => $t, deps => \@deps, recipe => join("\n", @recipe) };
+    }
     # the sources themselves are not extra prerequisites
     my %srcs = map { $_ => 1 } keys %{$target->{compile} || {}};
     for my $obj (keys %{$target->{obj_deps} || {}}) {
@@ -298,8 +365,11 @@ sub parse_depend_info {
                 # not an object (it made the output a prerequisite of
                 # itself).  Nor is a custom command's DEPFILE ("" out
                 # "custom" depfile): it made the output's rule a compile of
-                # no source
-                next if $src eq '';
+                # no source.  That depfile names what the command read.
+                if ($src eq '') {
+                    $target->{custom_depfile}{$obj} = $depfile if $compiler eq 'custom';
+                    next;
+                }
                 push @{$target->{sources}}, {
                     src     => $src,
                     obj     => $obj,
@@ -371,9 +441,11 @@ sub generate_smak_rules {
     my $build_dir = $cmake_info->{build_dir};
     my $targets = $cmake_info->{targets};
     my $target_deps = $cmake_info->{target_deps};
+    my $info_in_all = $cmake_info->{in_all} || {};
 
     # Map target name → output file (library or executable)
     my %target_output;
+    my @custom_outputs;   # add_custom_command outputs (for clean)
 
     for my $name (sort keys %$targets) {
         my $t = $targets->{$name};
@@ -478,6 +550,32 @@ sub generate_smak_rules {
             }
         }
 
+        # add_custom_command outputs, by build.make's rules (whose paths are
+        # the top build directory's, where smak runs), with what a DEPFILE
+        # names (build.make leaves that to compiler_depend.make, which only
+        # cmake's depend step fills)
+        for my $c (@{$t->{custom} || []}) {
+            my $out = $c->{out};
+            my %seen;
+            my @deps = grep { !$seen{$_}++ } @{$c->{deps}};
+            if (my $df = ($t->{custom_depfile} || {})->{$out}) {
+                my $abs_df = $df =~ m{^/} ? $df : "$build_dir/$df";
+                push @deps, grep { !$seen{$_}++ && -f $_ } _parse_cc_depfile($abs_df)
+                    if -f $abs_df;
+            }
+            my $key = "$makefile_key\t$out";
+            next if ($fixed_rule->{$key} // '') =~ /\S/;
+            $fixed_deps->{$key} = \@deps;
+            $fixed_rule->{$key} = $c->{recipe};
+            push @custom_outputs, $out;
+            # objects name a generated source by its absolute path
+            next if $out =~ m{^/};
+            my $abs_key = "$makefile_key\t$build_dir/$out";
+            next if exists $fixed_rule->{$abs_key} || exists $fixed_deps->{$abs_key};
+            $fixed_deps->{$abs_key} = [$out];
+            $fixed_rule->{$abs_key} = '';
+        }
+
         # Build link rule
         if ($t->{link_cmd}) {
             # Determine output file from link command
@@ -528,11 +626,75 @@ sub generate_smak_rules {
         $fixed_deps->{$dep_key} = $existing;
     }
 
+    # add_custom_target targets (no output of their own): `smak <name>`
+    # makes what build.make's <name> rule names, after the targets it
+    # depends on
+    my %utility;
+    for my $name (sort keys %$targets) {
+        my $t = $targets->{$name};
+        next if exists $target_output{$name} || !$t->{utility_deps};
+        my $key = "$makefile_key\t$name";
+        next if exists $fixed_rule->{$key} || exists $fixed_deps->{$key};
+        $utility{$name} = 1;
+        _declare_phony($makefile_key, $name);
+        $fixed_deps->{$key} = [@{$t->{utility_deps}}];
+        $fixed_rule->{$key} = '';
+    }
+    for my $name (sort keys %utility) {
+        my $deps = $fixed_deps->{"$makefile_key\t$name"};
+        for my $d (@{$target_deps->{$name} || []}) {
+            my $dd = $target_output{$d} // ($utility{$d} ? $d : undef);
+            push @$deps, $dd if defined $dd && !grep { $_ eq $dd } @$deps;
+        }
+    }
+
+    # cmake makes a target's custom outputs (its depend rule) and the
+    # targets it depends on before compiling it (Makefile2: depend, then
+    # build).  Here each object waits, order-only, for its target's custom
+    # outputs and for those of the targets it depends on, directly or not,
+    # custom targets included; their libraries stay prerequisites of the
+    # link only, so compiles still run side by side.
+    my %closure;
+    my $deps_of;
+    $deps_of = sub {
+        my ($n, $seen) = @_;
+        for my $d (@{$target_deps->{$n} || []}) {
+            next if $seen->{$d}++;
+            $deps_of->($d, $seen);
+        }
+        return $seen;
+    };
+    for my $name (sort keys %$targets) {
+        my $t = $targets->{$name};
+        next unless @{$t->{sources} || []};
+        my %seen;
+        my @pre = @{$t->{pre} || []};
+        for my $d (sort keys %{$deps_of->($name, {})}) {
+            push @pre, @{($targets->{$d} || {})->{pre} || []};
+            push @pre, $d if $utility{$d};
+        }
+        @pre = grep { !$seen{$_}++ } @pre;
+        next unless @pre;
+        (my $tdir_rel = $t->{dir}) =~ s{^\Q$build_dir\E/}{};
+        my $pre_key = "$makefile_key\t$tdir_rel/smak-pre";
+        next if exists $fixed_rule->{$pre_key} || exists $fixed_deps->{$pre_key};
+        $fixed_deps->{$pre_key} = \@pre;
+        $fixed_rule->{$pre_key} = '';
+        _declare_phony($makefile_key, "$tdir_rel/smak-pre");
+        for my $s (@{$t->{sources}}) {
+            my $ok = "$makefile_key\t$s->{obj}";
+            push @{$Smak::fixed_order_only{$ok}}, "$tdir_rel/smak-pre"
+                unless grep { $_ eq "$tdir_rel/smak-pre" } @{$Smak::fixed_order_only{$ok} || []};
+        }
+    }
+
     # Build top-level 'all' target
     my @all_outputs;
     for my $name (sort keys %target_output) {
         push @all_outputs, $target_output{$name};
     }
+    # custom targets in ALL
+    push @all_outputs, grep { $info_in_all->{$_} } sort keys %utility;
     if (@all_outputs) {
         my $dep_key = "$makefile_key\tall";
         $fixed_deps->{$dep_key} = \@all_outputs;
@@ -628,12 +790,21 @@ sub generate_smak_rules {
         push @clean_files, map { m{^/} ? $_ : "$build_dir/$_" } @{$targets->{$name}{objects} // []};
     }
     push @clean_files, map { "$build_dir/$_" } values %target_output;
+    push @clean_files, map { m{^/} ? $_ : "$build_dir/$_" } @custom_outputs;
     if (@clean_files && !exists $fixed_rule->{"$makefile_key\tclean"}) {
         $fixed_deps->{"$makefile_key\tclean"} = [];
         $fixed_rule->{"$makefile_key\tclean"} = "rm -f " . join(' ', @clean_files);
     }
 
     return \%target_output;
+}
+
+# A target smak is to treat as phony (as .PHONY: names it): run once a
+# build, and done for what waits on it (order-only prerequisites included)
+sub _declare_phony {
+    my ($makefile_key, $name) = @_;
+    my $list = ($Smak::pseudo_deps{"$makefile_key\t.PHONY"} //= []);
+    push @$list, $name unless grep { $_ eq $name } @$list;
 }
 
 # One-shot: detect, parse, and generate rules for a CMake build dir.

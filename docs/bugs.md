@@ -404,21 +404,51 @@ with smak as its make program. Fixed, test `test/test_cmake_package_helpers.sh`:
   `-DYYMAXDEPTH=10000000`.  Xyce through the interpreter: all 495 compile
   commands unchanged.
 
+- [x] **Custom commands in real-cmake trees were never run** (fixed
+  2026-12-13, test `test/test_cmake_custom_commands.sh`).  SmakCMake made
+  rules only for compiles and links, so an `add_custom_command` output
+  (OpenROAD's `ord-tclInitVar.cc`, its SWIG `*_wrap.cxx`) had no rule: a
+  tree cmake had not built once failed with "No rule to make target", and an
+  edited input (`.tcl`, `.i`) left the output stale; `add_custom_target`
+  targets were unknown (`smak <name>`, and ALL ones under `all`).  Now each
+  rule block of a target's build.make that is not a compile, link or one of
+  cmake's own becomes a smak rule, with build.make's variables put in, `$$`
+  kept for the shell and the `cmake_echo_color` line shown as its message
+  (COMMENT).  A DEPFILE's files (DependInfo `"" out "custom" depfile`) are
+  prerequisites too: build.make leaves them to compiler_depend.make, which
+  only cmake's depend step fills.  An output is keyed by its build-tree path
+  and, with no recipe of its own, by its absolute path (how objects name a
+  generated source).  A custom target's name makes what build.make's
+  `<name>` rule names, after the targets it depends on; the ones Makefile2
+  reaches from `all` are under `all`.  As cmake builds a target's custom
+  outputs (its `depend` rule) and its dependency targets before compiling
+  it, each object has the order-only prerequisite `<dir>/CMakeFiles/
+  <t>.dir/smak-pre` (declared phony): its target's custom outputs and those
+  of the targets it depends on, directly or not, custom targets included.
+  Libraries stay prerequisites of the link only, so compiles still run side
+  by side.  `clean` removes the custom outputs.  OpenROAD: 296 custom
+  rules, 234 targets with smak-pre, no compile rule changed, `smak -n` in
+  its built tree the same as before.  First tried: a sub-make per output
+  (`$(MAKE) -B -f <dir>/build.make <out>`, what cmake's Makefile2 does); the
+  sub-make ignored `-B` (a file only the DEPFILE names had changed), ran
+  twice through the relative and absolute keys, and `smak -j4` hung.
+
 Open:
 
-- [ ] **Custom commands in real-cmake trees are never run** (found
-  2026-12-13).  SmakCMake makes rules only for compiles and links, so an
-  `add_custom_command` output (OpenROAD's `ord-tclInitVar.cc`, its SWIG
-  `*_wrap.cxx`) has no rule: a tree cmake has not built once fails with "No
-  rule to make target", and an edited input (`.tcl`, `.i`) leaves the output
-  stale.  The interpreter's trees are not affected (it writes its own
-  rules).  Tried: a rule per custom block of build.make running `$(MAKE) -B
-  -f <dir>/build.make <out>` (what cmake's Makefile2 does), keyed by the
-  relative and the absolute path, with the DEPFILE's files as
-  prerequisites.  A clean build worked, but (1) the sub-make ignored `-B`
-  ("'dep.c' is up to date" after a file only the DEPFILE names changed), (2)
-  the two keys ran it twice, (3) `smak -j4` hung with the sub-make's
-  workers idle.  Not committed; each of the three is a bug of its own.
+- [ ] **The -j job server's deadlock assertion exits 0** (found 2026-12-13).
+  "ASSERTION FAILED: Deadlock detected in intermittent check: N jobs queued,
+  N workers ready, but nothing running" stops the build with status 0, so a
+  script or a parent make takes it for success.  Seen while an order-only
+  prerequisite could never be satisfied (next entry).
+- [ ] **-j: an order-only prerequisite that is neither a file nor declared
+  phony never counts as done** (found 2026-12-13).  The dispatcher (Smak.pm
+  order-only check) takes one as done only when its file exists or, for a
+  .PHONY target, when it ran this session; a target with prerequisites and
+  no recipe that makes no file (GNU make: done once its prerequisites are)
+  holds every job waiting on it, and the deadlock assertion above follows.
+  SmakCMake declares its own such targets phony.  Related, older: a job
+  whose target ends in `/depend` (or `/all`, `/build`, ...) is never marked
+  complete in `%completed_targets` ("phony targets should always run").
 
 <!-- The next four were found on 2026-12-01 by a review of xpra-tools b90ade4
      (its top Makefile now runs $(MAKE) -C xpra-view), and reproduced on

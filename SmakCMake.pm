@@ -168,6 +168,10 @@ sub parse_target_dir {
     # Parse flags.make for compiler flags
     parse_flags("$dir/flags.make", \%target);
 
+    # build.make: what a source's own properties add to its compile
+    # (set_source_files_properties) and to its object's prerequisites
+    parse_build_make("$dir/build.make", \%target, $build_dir);
+
     # Read link.txt for the link command
     if (-f "$dir/link.txt") {
         open(my $fh, '<', "$dir/link.txt") or return \%target;
@@ -194,6 +198,61 @@ sub parse_target_dir {
     }
 
     return \%target;
+}
+
+# Parse a target's build.make for each object's own compile, as cmake
+# writes it (smak's CMake interpreter writes the same):
+#
+#   sub/CMakeFiles/t.dir/a.c.o: /src/sub/a.c
+#   sub/CMakeFiles/t.dir/a.c.o: /src/extra.h              (OBJECT_DEPENDS)
+#   	cd /b/sub && /usr/bin/cc $(C_DEFINES) -DA -I/x $(C_INCLUDES) -x c++ $(C_FLAGS) -Wall -MD ... -c /src/sub/a.c
+#
+# {compile}{<source>} = {compiler, lang, defines, lang_flag, flags}: the
+# text around $(LANG_DEFINES), $(LANG_INCLUDES), $(LANG_FLAGS) (a source's
+# COMPILE_DEFINITIONS and INCLUDE_DIRECTORIES, LANGUAGE, COMPILE_FLAGS and
+# COMPILE_OPTIONS); {obj_deps}{<object>} = [prerequisites beyond the source]
+sub parse_build_make {
+    my ($file, $target, $build_dir) = @_;
+    open(my $fh, '<', $file) or return;
+    my %src_of;   # object -> its source (to leave the source out of obj_deps)
+    while (my $line = <$fh>) {
+        chomp $line;
+        if ($line =~ /^(\S+\.o(?:bj)?):\s+(\S+)\s*$/) {
+            my ($obj, $dep) = ($1, $2);
+            next if $dep =~ m{(?:^|/)(?:flags\.make|build\.make|depend\.make|compiler_depend\.(?:ts|make))$};
+            push @{$target->{obj_deps}{$obj}}, $dep;
+            next;
+        }
+        next unless $line =~ /^\t(.*)$/;
+        my $r = $1;
+        next unless $r =~ /\$\((\w+)_DEFINES\)/;
+        my $lang = $1;
+        next unless $r =~ /\s-c\s+(\S+)/;
+        my $src = $1;
+        my $o = $r =~ /\s-o\s+(\S+)/ ? $1 : '';
+        $r =~ s/^\s*cd\s+\S+\s+&&\s+//;
+        my ($compiler, $rest) = split /\s*\$\(\Q$lang\E_DEFINES\)\s*/, $r, 2;
+        next unless defined $rest && $rest =~ /\$\(\Q$lang\E_INCLUDES\)/ && $rest =~ /\$\(\Q$lang\E_FLAGS\)/;
+        my ($defines, $after_inc) = split /\s*\$\(\Q$lang\E_INCLUDES\)\s*/, $rest, 2;
+        my ($lang_flag, $after_flags) = split /\s*\$\(\Q$lang\E_FLAGS\)\s*/, $after_inc, 2;
+        $after_flags //= '';
+        # the source's flags: up to the dependency, output or input options
+        my $flags = $after_flags;
+        $flags =~ s/(?:^|\s+)(?:-MD\b|-o\s|-c\s).*$//;
+        $target->{compile}{$src} = {
+            compiler  => $compiler,
+            lang      => $lang,
+            defines   => $defines,
+            lang_flag => $lang_flag,
+            flags     => $flags,
+        };
+    }
+    close $fh;
+    # the sources themselves are not extra prerequisites
+    my %srcs = map { $_ => 1 } keys %{$target->{compile} || {}};
+    for my $obj (keys %{$target->{obj_deps} || {}}) {
+        $target->{obj_deps}{$obj} = [grep { !$srcs{$_} } @{$target->{obj_deps}{$obj}}];
+    }
 }
 
 # Parse DependInfo.cmake.
@@ -339,9 +398,16 @@ sub generate_smak_rules {
             my $abs_obj = $obj =~ m{^/} ? $obj : "$build_dir/$obj";
             my $abs_depfile = $depfile =~ m{^/} ? $depfile : "$build_dir/$depfile";
 
-            # Pick compiler and flags based on source extension
+            # Pick compiler and flags: as build.make compiles the source
+            # (with the source's own properties), else by its extension
             my (@parts, $lang);
-            if ($src =~ /\.f(?:90|95|03|08)?$/i || $src =~ /\.F(?:90|95|03|08)?$/i) {
+            if (my $ci = ($t->{compile} || {})->{$src}) {
+                $lang = $ci->{lang};
+                @parts = ($ci->{compiler},
+                          $flags->{"${lang}_DEFINES"} // '', $ci->{defines},
+                          $flags->{"${lang}_INCLUDES"} // '', $ci->{lang_flag},
+                          $flags->{"${lang}_FLAGS"} // '', $ci->{flags});
+            } elsif ($src =~ /\.f(?:90|95|03|08)?$/i || $src =~ /\.F(?:90|95|03|08)?$/i) {
                 $lang = 'Fortran';
                 @parts = ($cmake_info->{fortran_compiler});
                 push @parts, $flags->{Fortran_DEFINES} // '';
@@ -380,6 +446,8 @@ sub generate_smak_rules {
                 # header can't leave a still-valid object, and a missing prereq
                 # with no rule would otherwise wedge the build.
                 my @deps = ($src);
+                # OBJECT_DEPENDS (build.make's further prerequisites)
+                push @deps, @{($t->{obj_deps} || {})->{$obj} || []};
                 if (-f $abs_depfile) {
                     # Scope tracked headers to the project's own source and build
                     # trees — where iterative edits and configure_file

@@ -367,14 +367,32 @@ with smak as its make program. Fixed, test `test/test_cmake_package_helpers.sh`:
   (rules are keyed by output file). `<name>/fast` builds the targets `<name>`
   depends on too (cmake's leaves them out).
 
+- [x] **Source file properties** (fixed 2026-12-13, test
+  `test/test_cmake_source_properties.sh`).  `set_source_files_properties`
+  was an unknown command, `set_property(SOURCE)` stored nothing and
+  `get_property(SOURCE)` read nothing.  Now all four commands (with
+  `get_source_file_property`) keep a source's properties per directory as
+  cmake does, `DIRECTORY`/`TARGET_DIRECTORY` naming others (a relative file
+  name taken where the command is), and the interpreter writes each
+  target's `build.make` object rules the way cmake 3.31 does:
+  COMPILE_DEFINITIONS and INCLUDE_DIRECTORIES between `$(L_DEFINES)` and
+  `$(L_INCLUDES)`, `-x c++`/`-x c` for LANGUAGE, COMPILE_FLAGS and
+  COMPILE_OPTIONS after `$(L_FLAGS)`, OBJECT_DEPENDS as prerequisites;
+  HEADER_FILE_ONLY sources are not compiled or linked.
+  The same gap was in trees configured by real cmake: SmakCMake read only
+  `flags.make`, so every source property was dropped there too.  It now
+  reads each object's compile line and prerequisites from `build.make`.
+  Seen on existing trees (compile commands, old vs new SmakCMake): OpenROAD's
+  ABC (`.c` files with LANGUAGE CXX) was compiled as C by gcc with none of
+  its definitions, 2493 objects (CXX_DEFINES only in its flags.make); 63
+  SWIG wrappers lacked their `-Wno-*` options; yosys's Verilog parser lacked
+  `-DYYMAXDEPTH=10000000`.  Xyce through the interpreter: all 495 compile
+  commands unchanged.
+
 Open:
 
-- [ ] **`set_source_files_properties` unknown** (reported as an unknown
-  command; the configure succeeds). Per-source COMPILE_DEFINITIONS /
-  COMPILE_OPTIONS / INCLUDE_DIRECTORIES are dropped, and with them the
-  `DIRECTORY`/`TARGET_DIRECTORY` scoping (a property set in a subdirectory
-  reaches a target defined above it only with `TARGET_DIRECTORY`). Xyce's
-  libsvcd integration was written around it (target-wide define, pragmas).
+- [ ] `<name>/fast` builds the targets `<name>` depends on too (cmake's
+  leaves them out).
 
 <!-- The next four were found on 2026-12-01 by a review of xpra-tools b90ade4
      (its top Makefile now runs $(MAKE) -C xpra-view), and reproduced on

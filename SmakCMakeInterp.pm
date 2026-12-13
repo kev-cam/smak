@@ -2157,6 +2157,145 @@ $builtins{'continue'} = sub {
     $scope->{_continue} = 1;
 };
 
+# ─── Source file properties ──────────────────────────────────────────
+# set_source_files_properties, get_source_file_property and
+# set_property/get_property(SOURCE ...).  As in cmake a source's properties
+# belong to a directory: those set in a directory are seen by the targets
+# made there (DIRECTORY dirs... / TARGET_DIRECTORY targets... name other
+# directories).  Kept as $state->{source_props}{<source dir>}{<file>}{<prop>},
+# the file by its absolute path (a relative name: under the directory's
+# source dir and, for files a build makes, its binary dir).  What a compile
+# makes of them (_source_compile): COMPILE_DEFINITIONS, INCLUDE_DIRECTORIES,
+# COMPILE_FLAGS, COMPILE_OPTIONS, LANGUAGE, HEADER_FILE_ONLY, OBJECT_DEPENDS.
+
+# a path with . and .. taken out
+sub _canon_path {
+    my ($p) = @_;
+    my $abs = $p =~ m{^/};
+    my @out;
+    for my $c (split m{/+}, $p) {
+        next if $c eq '' || $c eq '.';
+        if ($c eq '..') {
+            if (@out && $out[-1] ne '..') { pop @out; }
+            elsif (!$abs)                 { push @out, '..'; }
+            next;
+        }
+        push @out, $c;
+    }
+    return ($abs ? '/' : '') . join('/', @out);
+}
+
+# the binary dir of a source dir of the project
+sub _binary_dir_of {
+    my ($state, $sdir) = @_;
+    return $state->{dir_binary}{$sdir} if $state->{dir_binary}{$sdir};
+    my $rel = File::Spec->abs2rel($sdir, $state->{source_dir});
+    return $rel eq '.' ? $state->{build_dir} : _canon_path("$state->{build_dir}/$rel");
+}
+
+# DIRECTORY d... / TARGET_DIRECTORY t... taken out of @$args: the
+# directories ([source dir, binary dir], ...) a command names, else the
+# current one
+sub _source_prop_dirs {
+    my ($state, $args, $stop) = @_;
+    my (@dirs, @rest, $kw);
+    my $cur = _canon_path($state->{current_source_dir} // $state->{source_dir});
+    for (my $i = 0; $i < @$args; ++$i) {
+        my $a = $args->[$i];
+        if ($a eq 'DIRECTORY' || $a eq 'TARGET_DIRECTORY') { $kw = $a; next; }
+        if (defined $kw && !($stop && $a =~ $stop)) {
+            if ($kw eq 'DIRECTORY') {
+                my $d = _canon_path($a =~ m{^/} ? $a : "$cur/$a");
+                push @dirs, [$d, _binary_dir_of($state, $d)];
+            } else {
+                my $t = $state->{targets}{$a};
+                $t = $state->{targets}{$state->{aliases}{$a}} if !$t && $state->{aliases}{$a};
+                push @dirs, [_canon_path($t->{source_dir}), _canon_path($t->{binary_dir} // $state->{build_dir})] if $t && $t->{source_dir};
+            }
+            next;
+        }
+        undef $kw;
+        push @rest, @$args[$i .. $#$args];
+        last;
+    }
+    @$args = @rest;
+    @dirs = ([$cur, _canon_path($state->{current_binary_dir} // $state->{build_dir})]) unless @dirs;
+    return @dirs;
+}
+
+# the absolute paths a file name stands for in a directory
+sub _source_prop_files {
+    my ($name, $sdir, $bdir) = @_;
+    return (_canon_path($name)) if $name =~ m{^/};
+    return (_canon_path("$sdir/$name"), _canon_path("$bdir/$name"));
+}
+
+# the current directory: [source dir, binary dir]
+sub _cur_dirs {
+    my ($state) = @_;
+    return [_canon_path($state->{current_source_dir} // $state->{source_dir}),
+            _canon_path($state->{current_binary_dir} // $state->{build_dir})];
+}
+
+# files named where $at is ([source dir, binary dir]: relative names are
+# taken from there, as cmake does), their properties kept in the directories
+# @$dirs
+sub _set_source_prop {
+    my ($state, $dirs, $at, $files, $prop, $vals, $append) = @_;
+    for my $d (@$dirs) {
+        for my $f (@$files) {
+            for my $k (_source_prop_files($f, @$at)) {
+                my $h = $state->{source_props}{$d->[0]}{$k} //= {};
+                my $v = join(';', @$vals);
+                if ($append && defined $h->{$prop} && $h->{$prop} ne '') {
+                    $h->{$prop} .= ($append == 2 ? '' : ';') . $v;
+                } else {
+                    $h->{$prop} = $v;
+                }
+            }
+        }
+    }
+}
+
+# a source's property (undef if not set) kept in directory $dir, the file
+# named where $at is: the first of its paths that has it
+sub _get_source_prop {
+    my ($state, $dir, $at, $name, $prop) = @_;
+    for my $k (_source_prop_files($name, @$at)) {
+        my $h = $state->{source_props}{$dir->[0]}{$k} or next;
+        return $h->{$prop} if exists $h->{$prop};
+    }
+    return undef;
+}
+
+$builtins{'set_source_files_properties'} = sub {
+    my ($state, $args, $cmd, $scope) = @_;
+    # set_source_files_properties(files... [DIRECTORY dirs...]
+    #     [TARGET_DIRECTORY targets...] PROPERTIES prop value ...)
+    my @a = @$args;
+    my @files;
+    push @files, shift @a while @a && $a[0] !~ /^(?:DIRECTORY|TARGET_DIRECTORY|PROPERTIES)$/;
+    my @dirs = _source_prop_dirs($state, \@a, qr/^PROPERTIES$/);
+    shift @a if @a && $a[0] eq 'PROPERTIES';
+    while (@a) {
+        my $prop = shift @a;
+        my $val = @a ? shift @a : '';
+        _set_source_prop($state, \@dirs, _cur_dirs($state), \@files, $prop, [$val], 0);
+    }
+};
+
+$builtins{'get_source_file_property'} = sub {
+    my ($state, $args, $cmd, $scope) = @_;
+    # get_source_file_property(var file [DIRECTORY dir | TARGET_DIRECTORY target] prop)
+    my @a = @$args;
+    my $out = shift @a;
+    my $file = shift @a;
+    my $prop = pop @a;
+    my @dirs = _source_prop_dirs($state, \@a);
+    my $v = _get_source_prop($state, $dirs[0], _cur_dirs($state), $file, $prop);
+    $scope->{vars}{$out} = defined $v ? $v : 'NOTFOUND';
+};
+
 $builtins{'get_target_property'} = sub {
     my ($state, $args, $cmd, $scope) = @_;
     my ($out, $target, $prop) = @$args;
@@ -2183,6 +2322,21 @@ $builtins{'get_property'} = sub {
     # get_property(<var> <GLOBAL|DIRECTORY|TARGET|SOURCE|CACHE> [<name>] PROPERTY <prop> [SET])
     my $out = shift @$args;
     my $scope_kw = shift @$args;
+    if ($scope_kw eq 'SOURCE') {
+        # get_property(var SOURCE file [DIRECTORY d|TARGET_DIRECTORY t]
+        #     PROPERTY p [SET|DEFINED|BRIEF_DOCS|FULL_DOCS])
+        my @a = @$args;
+        my $file = shift @a;
+        my @dirs = _source_prop_dirs($state, \@a, qr/^PROPERTY$/);
+        shift @a if @a && $a[0] eq 'PROPERTY';
+        my $prop = shift @a // '';
+        my $v = _get_source_prop($state, $dirs[0], _cur_dirs($state), $file, $prop);
+        my $how = $a[0] // '';
+        $scope->{vars}{$out} = $how eq 'SET' || $how eq 'DEFINED' ? (defined $v ? 1 : 0)
+                             : $how =~ /_DOCS$/ ? 'NOTFOUND'
+                             : (defined $v ? $v : '');
+        return;
+    }
     my $target_name;
     if ($scope_kw eq 'TARGET' || $scope_kw eq 'CACHE' || $scope_kw eq 'SOURCE') {
         $target_name = shift @$args;
@@ -2240,6 +2394,23 @@ $builtins{'set_property'} = sub {
     my ($state, $args, $cmd, $scope) = @_;
     # set_property(<scope> <name>... [APPEND|APPEND_STRING] PROPERTY <prop> <vals>...)
     my $scope_kw = shift @$args;
+    if ($scope_kw eq 'SOURCE') {
+        # set_property(SOURCE files... [DIRECTORY dirs...] [TARGET_DIRECTORY
+        #     targets...] [APPEND|APPEND_STRING] PROPERTY p vals...)
+        my @a = @$args;
+        my @files;
+        push @files, shift @a
+            while @a && $a[0] !~ /^(?:DIRECTORY|TARGET_DIRECTORY|APPEND|APPEND_STRING|PROPERTY)$/;
+        my @dirs = _source_prop_dirs($state, \@a, qr/^(?:APPEND|APPEND_STRING|PROPERTY)$/);
+        my $append = 0;
+        if (@a && $a[0] eq 'APPEND')           { $append = 1; shift @a; }
+        elsif (@a && $a[0] eq 'APPEND_STRING') { $append = 2; shift @a; }
+        shift @a if @a && $a[0] eq 'PROPERTY';
+        my $prop = shift @a;
+        return unless defined $prop;
+        _set_source_prop($state, \@dirs, _cur_dirs($state), \@files, $prop, \@a, $append);
+        return;
+    }
     my @names;
     if ($scope_kw eq 'TARGET' || $scope_kw eq 'CACHE' || $scope_kw eq 'SOURCE'
         || $scope_kw eq 'DIRECTORY' || $scope_kw eq 'TEST') {
@@ -3616,6 +3787,8 @@ $builtins{'add_subdirectory'} = sub {
     my $saved_src = $state->{current_source_dir};
     my $saved_bin = $state->{current_binary_dir};
     push @{$state->{subdirs}{$saved_bin}}, $binary_subdir;
+    # (set_property(SOURCE ... DIRECTORY d): d's binary dir)
+    $state->{dir_binary}{_canon_path($source_subdir)} = _canon_path($binary_subdir);
     $state->{current_source_dir} = $source_subdir;
     $state->{current_binary_dir} = $binary_subdir;
 
@@ -3719,6 +3892,7 @@ sub _generate_makefiles {
 
         _write_flags_make($t, $tdir, $state, $name);
         _write_depend_info($t, $tdir, $state, $name);
+        _write_build_make($t, $tdir, $state, $name);
         _write_link_txt($t, $tdir, $state, $name);
     }
 
@@ -4352,8 +4526,8 @@ sub _write_flags_make {
 
     # Emit flags for each language the target uses
     my %langs;
-    for my $src (@{$t->{sources}}) {
-        $langs{ _src_lang($src) }++;
+    for my $sc (_compiled_sources($t, $state)) {
+        $langs{ $sc->[1]{lang} }++;
     }
     # Shared libraries (libtype=shared) need -fPIC on every object so the
     # final .so can be linked. Apply at compile time for any target that
@@ -4372,6 +4546,103 @@ sub _write_flags_make {
     close($fh);
 }
 
+# What a target's compile of one source makes of the source's properties
+# (set_source_files_properties): {lang, header_only, defines (the -D and
+# -I that cmake puts between $(LANG_DEFINES) and $(LANG_INCLUDES)), lang_flag
+# (between $(LANG_INCLUDES) and $(LANG_FLAGS): -x c++ for a .c compiled as
+# C++), flags (after $(LANG_FLAGS): COMPILE_FLAGS, COMPILE_OPTIONS),
+# depends (OBJECT_DEPENDS)}
+sub _source_compile {
+    my ($t, $src, $state) = @_;
+    my $dir = [_canon_path($t->{source_dir} // $state->{source_dir}),
+               _canon_path($t->{binary_dir} // $state->{build_dir})];
+    my $get = sub { _get_source_prop($state, $dir, $dir, $src, $_[0]) };
+    my $list = sub { my $v = $get->($_[0]); defined $v ? _split_list($v) : () };
+    my $ext = _src_lang($src);
+    my $lang = $get->('LANGUAGE');
+    $lang = $ext unless defined $lang && $lang =~ /^(?:C|CXX|Fortran)$/;
+    my $ho = $get->('HEADER_FILE_ONLY');
+    my $abs = sub { my $p = shift; $p =~ m{^/} ? $p : _canon_path("$dir->[0]/$p") };
+    my @def = map { '-D' . _sh_word($_) } $list->('COMPILE_DEFINITIONS');
+    my @inc = map { '-I' . _sh_word($abs->($_)) } $list->('INCLUDE_DIRECTORIES');
+    my $lflag = '';
+    if ($lang ne $ext) {
+        $lflag = $lang eq 'CXX' ? '-x c++' : $lang eq 'C' ? '-x c' : '';
+    }
+    my @flags;
+    my $cf = $get->('COMPILE_FLAGS');
+    push @flags, $cf if defined $cf && $cf ne '';
+    push @flags, map { _sh_word($_) } $list->('COMPILE_OPTIONS');
+    return {
+        lang        => $lang,
+        header_only => (defined $ho && $ho =~ /^(?:1|ON|YES|TRUE|Y)$/i) ? 1 : 0,
+        defines     => join(' ', @def, @inc),
+        lang_flag   => $lflag,
+        flags       => join(' ', @flags),
+        depends     => [map { $abs->($_) } $list->('OBJECT_DEPENDS')],
+    };
+}
+
+# a word for the shell (a definition's value with spaces or quotes)
+sub _sh_word {
+    my ($w) = @_;
+    return $w if $w =~ m{^[A-Za-z0-9_=.,:/+\-@%]*$};
+    (my $q = $w) =~ s/'/'\\''/g;
+    return "'$q'";
+}
+
+# a target's sources that are compiled (not HEADER_FILE_ONLY), each with
+# what its compile makes of its properties
+sub _compiled_sources {
+    my ($t, $state) = @_;
+    my @out;
+    for my $src (@{$t->{sources}}) {
+        my $c = _source_compile($t, $src, $state);
+        next if $c->{header_only};
+        push @out, [$src, $c];
+    }
+    return @out;
+}
+
+# build.make as cmake writes it, for the object rules: an object's
+# prerequisites (its source, OBJECT_DEPENDS) and its compile line, with the
+# source's own definitions, include directories and flags where cmake puts
+# them (SmakCMake reads them back)
+sub _write_build_make {
+    my ($t, $tdir, $state, $name) = @_;
+    my $build_dir = $state->{build_dir};
+    my $tbin = $t->{binary_dir} // $build_dir;
+    my $rel_bin = File::Spec->abs2rel($tbin, $build_dir);
+    $rel_bin = '' if $rel_bin eq '.';
+    open(my $fh, '>', "$tdir/build.make") or die "write $tdir/build.make: $!";
+    print $fh "# CMAKE generated file: DO NOT EDIT!\n";
+    print $fh "# Generated by SmakCMakeInterp (object rules only: smak reads them)\n\n";
+    my $pic = ($t->{libtype} // '') eq 'shared' ? 1 : 0;
+    for my $sc (_compiled_sources($t, $state)) {
+        my ($src, $c) = @$sc;
+        my $src_path = _resolve_source_path($src, $t);
+        (my $base = $src) =~ s{^.*/}{};
+        my $obj = "CMakeFiles/$name.dir/$base.o";
+        my $top_obj = $rel_bin eq '' ? $obj : "$rel_bin/$obj";
+        my $L = $c->{lang};
+        print $fh "$top_obj: $src_path\n";
+        print $fh "$top_obj: $_\n" for @{$c->{depends}};
+        my @cmd = (_compiler_for_lang($L, $state), "\$(${L}_DEFINES)");
+        push @cmd, $c->{defines} if $c->{defines} ne '';
+        push @cmd, "\$(${L}_INCLUDES)";
+        push @cmd, $c->{lang_flag} if $c->{lang_flag} ne '';
+        push @cmd, "\$(${L}_FLAGS)";
+        push @cmd, $c->{flags} if $c->{flags} ne '';
+        if ($L eq 'Fortran') {
+            push @cmd, "-c $src_path -o $obj";
+        } else {
+            push @cmd, "-MD -MT $obj -MF $obj.d -o $obj -c $src_path";
+        }
+        print $fh "\tcd $tbin && ", join(' ', @cmd), "\n\n";
+    }
+    close $fh;
+}
+
 sub _src_lang {
     my $src = shift;
     return 'Fortran' if $src =~ /\.f(\d+)?$/i;
@@ -4381,7 +4652,7 @@ sub _src_lang {
 
 sub _write_depend_info {
     my ($t, $tdir, $state, $name) = @_;
-    my $lang = _primary_lang($t);
+    my $lang = _primary_lang($t, $state);
     # CMake writes obj paths in DependInfo.cmake relative to the TOP
     # build dir (e.g., "src/CMakeFiles/XyceLib.dir/foo.o").
     my $build_dir = $state->{build_dir};
@@ -4396,7 +4667,7 @@ sub _write_depend_info {
     print $fh "# Generated by SmakCMakeInterp\n\n";
     print $fh "set(CMAKE_DEPENDS_LANGUAGES\n  \"$lang\"\n  )\n";
     print $fh "set(CMAKE_DEPENDS_DEPENDENCY_FILES\n";
-    for my $src (@{$t->{sources}}) {
+    for my $src (map { $_->[0] } _compiled_sources($t, $state)) {
         my $src_path = _resolve_source_path($src, $t);
         my $obj_base = $src;
         $obj_base =~ s{^.*/}{};
@@ -4463,12 +4734,12 @@ sub _build_rpath_flag {
 
 sub _write_link_txt {
     my ($t, $tdir, $state, $name) = @_;
-    my $lang = _primary_lang($t);
+    my $lang = _primary_lang($t, $state);
     my @objs = map {
-        my $s = $_;
+        my $s = $_->[0];
         $s =~ s{^.*/}{};
         "CMakeFiles/$name.dir/$s.o"
-    } @{$t->{sources}};
+    } _compiled_sources($t, $state);
     # Dedupe object list — sources sometimes get added more than once (e.g.
     # an inner CMakeLists `APPEND_GLOB SOURCES x.cpp` followed by a sibling
     # `LIST(APPEND SOURCES x.cpp)` that resolves to the same absolute file).
@@ -4605,7 +4876,14 @@ sub _resolve_link_libraries {
 }
 
 sub _primary_lang {
-    my ($t) = @_;
+    my ($t, $state) = @_;
+    # (a source compiled as another language, set_source_files_properties
+    # LANGUAGE: that language)
+    if ($state && $state->{source_props}) {
+        for my $sc (_compiled_sources($t, $state)) {
+            return $sc->[1]{lang} if $sc->[1]{lang} ne _src_lang($sc->[0]);
+        }
+    }
     for my $src (@{$t->{sources}}) {
         return 'Fortran' if $src =~ /\.f(\d+)?$/i;
         return 'C'       if $src =~ /\.c$/;

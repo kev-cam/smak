@@ -10594,6 +10594,7 @@ sub cmd_build {
                         my $n = sysread($socket, $data, 65536);
                         unless ($n) {
                             print "Connection to job server lost\n";
+                            $exit_code = 1;
                             last;
                         }
                         $read_buf .= $data;
@@ -12678,6 +12679,7 @@ HELP
                             my $response = <$job_server_socket>;
                             unless (defined $response) {
                                 print $OUT "Connection to job server lost\n";
+                                $job_done = 1;   # not "timed out": it is gone
                                 last;
                             }
                             chomp $response;
@@ -16622,9 +16624,15 @@ sub run_job_master {
                         # Exception: phony targets don't have files
                         my $is_phony_dep = is_phony_target($single_dep);
                         my $file_exists = -e $dep_path;
-                        my $is_complete = $is_phony_dep ?
-                                         (exists $phony_ran_this_session{$single_dep} || exists $completed_targets{$single_dep}) :
-                                         $file_exists;
+                        # A target made this session is done whether or not it made a file
+                        # (GNU make: a target with prerequisites and no recipe, or a recipe
+                        # that writes no file, is done once it has run).
+                        # in_progress and phony_ran_this_session are this build's.
+                        my $ran_now = exists $phony_ran_this_session{$single_dep} ||
+                                       (($in_progress{$single_dep} // '') eq 'done');
+                        my $is_complete = $ran_now || ($is_phony_dep ?
+                                         exists $completed_targets{$single_dep} :
+                                         $file_exists);
 
                         print STDERR "DEBUG dispatch:     is_phony=$is_phony_dep, file_exists=$file_exists, is_complete=$is_complete\n" if $ENV{SMAK_DEBUG};
 

@@ -1526,7 +1526,14 @@ if (!$debug) {
         while (1) {
             # Read job completion notifications from job server
             my $response = <$Smak::job_server_socket>;
-            last unless defined $response;
+            unless (defined $response) {
+                # The job server went away before it said the build was over
+                # (it died, e.g. on its deadlock assertion): the build failed.
+                STDOUT->flush();
+                print STDERR "$Smak::MKP: *** job server exited before the build finished.  Stop.\n";
+                $job_server_exit_code = 2 if $job_server_exit_code < 2;
+                last;
+            }
 
             chomp $response;
             if ($response =~ /^JOB_COMPLETE (.+?) (\d+)$/) {

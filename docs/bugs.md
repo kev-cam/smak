@@ -433,22 +433,28 @@ with smak as its make program. Fixed, test `test/test_cmake_package_helpers.sh`:
   sub-make ignored `-B` (a file only the DEPFILE names had changed), ran
   twice through the relative and absolute keys, and `smak -j4` hung.
 
-Open:
-
-- [ ] **The -j job server's deadlock assertion exits 0** (found 2026-12-13).
-  "ASSERTION FAILED: Deadlock detected in intermittent check: N jobs queued,
-  N workers ready, but nothing running" stops the build with status 0, so a
-  script or a parent make takes it for success.  Seen while an order-only
-  prerequisite could never be satisfied (next entry).
-- [ ] **-j: an order-only prerequisite that is neither a file nor declared
-  phony never counts as done** (found 2026-12-13).  The dispatcher (Smak.pm
-  order-only check) takes one as done only when its file exists or, for a
-  .PHONY target, when it ran this session; a target with prerequisites and
-  no recipe that makes no file (GNU make: done once its prerequisites are)
-  holds every job waiting on it, and the deadlock assertion above follows.
-  SmakCMake declares its own such targets phony.  Related, older: a job
-  whose target ends in `/depend` (or `/all`, `/build`, ...) is never marked
-  complete in `%completed_targets` ("phony targets should always run").
+- [x] **The -j job server's deadlock assertion exited 0** (found and fixed
+  2026-12-13, test `test/test_order_only_done.sh`).  "ASSERTION FAILED:
+  Deadlock detected in intermittent check: N jobs queued, N workers ready,
+  but nothing running" killed the job server, and smak took the closed
+  connection for the end of the build: status 0, so a script or a parent
+  make took it for success.  Now a job server that goes away before it
+  reports the build over is a failed build: `smak: *** job server exited
+  before the build finished.  Stop.`, status 2 (the CLI's `build` says
+  "Build failed" instead of "succeeded", or "timed out").
+- [x] **-j: an order-only prerequisite that was neither a file nor declared
+  phony never counted as done** (found and fixed 2026-12-13, same test).
+  The dispatcher (Smak.pm order-only check) took one as done only when its
+  file existed or, for a .PHONY target, when it had run this session; a
+  target with prerequisites and no recipe that makes no file (GNU make: done
+  once its prerequisites are) held every job waiting on it, and the
+  deadlock assertion above followed.  So did a recipe that writes no file
+  (GNU make does not ask a recipe to make its target), and cmake's
+  `<t>.dir/depend` (smak takes `*/depend`, `*/all`, `*/build`, ... as
+  phony, so it was never marked complete, but it is not declared phony, so
+  the order-only check wanted its file).  Now a prerequisite made this
+  build counts as done whether or not a file exists (`%in_progress`
+  "done", or it ran as a phony).
 
 <!-- The next four were found on 2026-12-01 by a review of xpra-tools b90ade4
      (its top Makefile now runs $(MAKE) -C xpra-view), and reproduced on

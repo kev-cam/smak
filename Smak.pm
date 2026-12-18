@@ -2315,6 +2315,42 @@ sub relay_to_job_server {
 
         open(STDOUT, '>&', $save_stdout);
 
+        # A prerequisite that leads back to its own target is dropped, as make
+        # does ("Circular a <- b dependency dropped."): the job-master would
+        # hold each of the two jobs for the other.  Walked as make walks: from
+        # the goals, a target's prerequisites in the order written, those
+        # after the `|` last; the one dropped is the one that closes the ring.
+        my %cycle_edge;   # "target\tprerequisite" => 1
+        {
+            my %state;    # 1: on the path being walked, 2: done
+            my $all = sub { my $ci = $capture_targets->{$_[0]};
+                            [@{$ci->{deps} || []}, @{$ci->{order_only} || []}] };
+            for my $goal (@targets_to_build, sort keys %{$capture_targets}) {
+                next if $state{$goal} || !$capture_targets->{$goal};
+                $state{$goal} = 1;
+                my @path = ([$goal, $all->($goal)]);
+                while (@path) {
+                    my ($node, $todo) = @{$path[-1]};
+                    unless (@$todo) { $state{$node} = 2; pop @path; next; }
+                    my $pre = shift @$todo;
+                    if (($state{$pre} // 0) == 1) {
+                        warn "$MKP: Circular $node <- $pre dependency dropped.\n"
+                            unless $cycle_edge{"$node\t$pre"}++;
+                        next;
+                    }
+                    next if $state{$pre} || !$capture_targets->{$pre};
+                    $state{$pre} = 1;
+                    push @path, [$pre, $all->($pre)];
+                }
+            }
+        }
+        # a captured target's prerequisites of one kind, without those dropped
+        my $prereqs = sub {
+            my ($name, $kind) = @_;
+            grep { !$cycle_edge{"$name\t$_"} } @{$capture_targets->{$name}{$kind} || []};
+        };
+        my $has_recipe = sub { (($_[0]{expanded_rule} || $_[0]{rule} || '') =~ /\S/) ? 1 : 0 };
+
         # Submit each captured target with a command to the parent job-server
         # Track multi-output sibling groups so we only submit once per group
         my %submitted_sibling_group;
@@ -2335,7 +2371,8 @@ sub relay_to_job_server {
                 }
             }
 
-            my @deps = @{$info->{deps} || []};
+            my @deps = $prereqs->($target, 'deps');
+            my @direct_deps = @deps;
             # Recipe-less targets are not submitted (zstd: `lib: libzstd.a
             # libzstd`, needed by lib-release): depend on what they depend on,
             # or the job-server waits for a job that never comes.
@@ -2346,7 +2383,7 @@ sub relay_to_job_server {
                     my $ci = $capture_targets->{$_};
                     ($ci && !((($ci->{expanded_rule} || $ci->{rule} || '') =~ /\S/))
                         && @{$ci->{deps} || []} && !-e $_ && !$seen_composite{$_}++)
-                        ? $flatten->(@{$ci->{deps} || []}) : ($_)
+                        ? $flatten->($prereqs->($_, 'deps')) : ($_)
                 } @_;
             };
             @deps = $flatten->(@deps);
@@ -2357,23 +2394,32 @@ sub relay_to_job_server {
             # one stands for everything it depends on, order-only or not.  One
             # with no job here (exists, only .PHONY, or no rule) is not sent:
             # nothing would ever make it and the job would wait forever.
-            my @order_only;
-            {
-                my %seen_oo;
-                my $walk;
-                $walk = sub {
-                    for my $p (@_) {
-                        next if $seen_oo{$p}++;
-                        my $ci = $capture_targets->{$p} or next;
-                        if ((($ci->{expanded_rule} || $ci->{rule} || '') =~ /\S/)) {
-                            push @order_only, $p;
-                        } else {
-                            $walk->(@{$ci->{deps} || []}, @{$ci->{order_only} || []});
-                        }
-                    }
-                };
-                $walk->(@{$info->{order_only} || []});
-            }
+            my %seen_order_only;
+            my $order_only_jobs;
+            $order_only_jobs = sub {
+                map {
+                    my $ci = $capture_targets->{$_};
+                    (!$ci || $seen_order_only{$_}++) ? ()
+                        : $has_recipe->($ci) ? ($_)
+                        : $order_only_jobs->($prereqs->($_, 'deps'), $prereqs->($_, 'order_only'))
+                } @_;
+            };
+            # Its own, and those of the recipe-less targets among its normal
+            # prerequisites (`out: tools`, `tools: | bin/tool`): no job is
+            # sent for `tools`, so nothing else would wait for bin/tool.
+            my @order_only_names = $prereqs->($target, 'order_only');
+            my %seen_recipe_less;
+            my $through_recipe_less;
+            $through_recipe_less = sub {
+                for my $d (@_) {
+                    my $ci = $capture_targets->{$d};
+                    next if !$ci || $has_recipe->($ci) || $seen_recipe_less{$d}++;
+                    push @order_only_names, $prereqs->($d, 'order_only');
+                    $through_recipe_less->($prereqs->($d, 'deps'));
+                }
+            };
+            $through_recipe_less->(@direct_deps);
+            my @order_only = grep { $_ ne $target } $order_only_jobs->(@order_only_names);
             # A missing prerequisite with no rule body (`FORCE:`) is not sent:
             # no job would make it. As in make, it makes this target's recipe
             # run every time; what depends on the target is then judged by
@@ -2411,6 +2457,22 @@ sub relay_to_job_server {
             # Use line-count protocol for multi-line commands
             my @cmd_lines = grep { /\S/ } split(/\n/, $rule);
             @cmd_lines = map { /^\s*[+-]*@/ ? $_ : "\@$_" } @cmd_lines if $silent_target;
+            # What the target changes in its recipe's environment
+            # (`debug: export CFLAGS = -g`).  The job runs in a worker of the
+            # job-master, which knows this sub-make's environment (CHILD_ENV)
+            # and nothing of its targets'.  Sent before the job, where a
+            # job-master that does not know the line skips it.
+            if (my $job_env = $info->{env}) {
+                for my $name (sort keys %$job_env) {
+                    next unless $name =~ /^\w+$/;
+                    if (defined $job_env->{$name}) {
+                        (my $value = $job_env->{$name}) =~ s/\n/ /g;
+                        print $sock "CHILD_JOB_ENV $name=$value\n";
+                    } else {
+                        print $sock "CHILD_JOB_ENV $name\n";
+                    }
+                }
+            }
             print $sock "SUBMIT_JOB\n";
             print $sock "$target\n";
             print $sock "$exec_dir\n";
@@ -8606,6 +8668,9 @@ sub build_target {
         # Update capture with fully expanded command (for job server dispatch)
         if ($capture_targets && exists $capture_targets->{$target}) {
             $capture_targets->{$target}{expanded_rule} = $expanded;
+            # exported variables with the target's values (recipe_env), for
+            # the job a relay submits
+            $capture_targets->{$target}{env} = recipe_env();
         }
 
         warn "DEBUG[" . __LINE__ . "]:   About to execute commands\n" if $ENV{SMAK_DEBUG};
@@ -8980,6 +9045,14 @@ sub build_target {
                     # read again with them (zstd: `$(MAKE) $@ BUILD_DIR=obj/..`
                     # selects the `else` side of `ifndef BUILD_DIR`).
                     if ($sub_vars_ref && %$sub_vars_ref) {
+                        goto EXECUTE_EXTERNAL_COMMAND;
+                    }
+                    # Relay capture mode: as for `$(MAKE) -C dir` above.  The
+                    # target is submitted with this line as its command, and
+                    # the sub-make it starts submits its own jobs; expanded
+                    # here as well, the same targets were submitted by two
+                    # relays, the first of which was never told they were done.
+                    if ($relay_capture_mode) {
                         goto EXECUTE_EXTERNAL_COMMAND;
                     }
                     # Before recursing into sub-targets, build the parent's dependencies
@@ -13869,6 +13942,7 @@ sub run_job_master {
     our @child_sockets;  # Child smak connections (for CHILD_CONNECT protocol)
     our %child_job_targets;  # child_socket => { target => 1, ... } (jobs belonging to each child)
     our %target_to_child;    # target => child_socket (reverse lookup for completion tracking)
+    our %child_next_job_env; # child_socket => { name => value } (its next job's own environment, CHILD_JOB_ENV)
     our %child_exit_codes;   # child_socket => max_exit_code (track failures per child)
     our %child_all_submitted; # child_socket => 1 (set when CHILD_DONE received, all jobs submitted)
     our %builtin_fork_pipes; # stringified_pipe_fh => { pid, target, pipe_fh, group? } (builtin fork children)
@@ -19419,6 +19493,7 @@ sub run_job_master {
                     delete $child_exit_codes{$socket};
                     delete $child_all_submitted{$socket};
                     delete $child_env{$socket};
+                    delete $child_next_job_env{$socket};
                     $select->remove($socket);
                     @child_sockets = grep { $_ != $socket } @child_sockets;
                     close($socket);
@@ -19436,6 +19511,10 @@ sub run_job_master {
                     # the sub-make's own lines ("Entering directory")
                     if ($master_socket) { print $master_socket "OUTPUT $1\n"; $master_socket->flush(); }
                     else { print "$1\n"; STDOUT->flush(); }
+                } elsif ($line =~ /^CHILD_JOB_ENV (\w+)(?:=(.*))?$/) {
+                    # a variable of the environment of the job submitted
+                    # next, where its target changes it (no value: not set)
+                    $child_next_job_env{$socket}{$1} = $2;
                 } elsif ($line eq 'SUBMIT_JOB') {
                     # Child is submitting a job (protocol: target, exec_dir, DEPS N, deps, SIBLINGS N, siblings, COMMAND_LINES N, cmds)
                     # Temporarily switch to blocking for multi-line protocol read
@@ -19476,6 +19555,8 @@ sub run_job_master {
                     chomp $cmd_header if defined $cmd_header;
                     my ($child_phony, $child_intermediate, $child_always) = (0, 0, 0);
                     my @order_only;
+                    # the CHILD_JOB_ENV lines sent before this job
+                    my $own_env = delete $child_next_job_env{$socket};
                     while (defined $cmd_header && $cmd_header =~ /^(PHONY|INTERMEDIATE|ALWAYS|ORDER_ONLY (.+))$/) {
                         push @order_only, $2 if defined $2;
                         $child_phony = 1 if $1 eq 'PHONY';
@@ -19584,7 +19665,9 @@ sub run_job_master {
                             from_child => 1,
                             phony => $child_phony,
                             always => $child_always,
-                            env => child_job_env($socket),
+                            # the sub-make's environment, then the target's own
+                            env => ($own_env ? { %{child_job_env($socket) || {}}, %$own_env }
+                                             : child_job_env($socket)),
                         };
                         $relayed_phony{$target} = 1 if $child_phony;
                         if ($child_intermediate) {
@@ -19686,8 +19769,12 @@ sub run_job_master {
                         $target_layer{$job->{target}} = $layer;
                     }
                     # Iterate until stable
+                    # (a job's layer rises at most once for each job below
+                    # it; more passes than that mean a ring of prerequisites,
+                    # where every pass raises the layers again, for ever)
                     my $layer_changed = 1;
-                    while ($layer_changed) {
+                    my $passes = @child_jobs + 1;
+                    while ($layer_changed && $passes-- > 0) {
                         $layer_changed = 0;
                         for my $job (@child_jobs) {
                             my $new_layer = compute_target_layer([@{$job->{deps}}, @{$job->{order_only_deps} || []}]);

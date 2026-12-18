@@ -5,6 +5,176 @@ hypothesis. Tick off (replace `- [ ]` with `- [x]`) when fixed.
 
 ## Open
 
+### A relaying sub-make under -j: rings of prerequisites, `$(MAKE) goal` of the same makefile, order-only behind a recipe-less target, what a target exports — FIXED 2026-12-17
+
+- [x] **FIXED (2026-12-17, P620A), on top of 09187c3 (the entry below):**
+  four more things about the jobs a sub-make relays to the job server,
+  found by two review passes over P620A's own version of the order-only
+  fix. Tests: `test/test_relay_order_only_shapes.sh` (71 checks
+  against GNU make; 09187c3 fails 17, give or take one with timing: the
+  rings, the nested sub-makes, the recipe-less target in between) and
+  `test/test_relay_target_export.sh` (12 checks; 09187c3 fails 8).
+  `test/test_suffix_chain_vpath.sh` (64 checks, all passing at 09187c3)
+  adds automake's shape to the suffix-rule cases: the recipe-less
+  `src/lexer.o: src/$(am__dirstamp)` beside the chain, and `src/lexer.c`
+  as a goal.
+  1. *Rings.* With order-only prerequisites counted in the layers,
+     `a: | b` and `b: | a` in a relayed sub-make made the layer
+     computation of `run_job_master` raise both layers on every pass, for
+     ever (the job server at 100% CPU, nothing printed). Two normal
+     prerequisites in a ring did that before 09187c3 as well. The relay
+     now drops the prerequisite that closes a ring, as make does, and says
+     so ("Circular b <- a dependency dropped."): the same line and the
+     same order of recipes as make's, though the recipe's automatic
+     variables still name the dropped prerequisite (next entry). The layer
+     loop is bounded too: a ring that reaches the job server some other
+     way (a 09187c3 sub-make under a newer job server) leaves its jobs
+     waiting for each other, without the spinning.
+  2. *`$(MAKE) goal` inside a sub-make, same makefile.* The relay's capture
+     expanded such a line in place (it already left `$(MAKE) -C dir`
+     alone), so the inner goal's jobs were submitted by the outer relay
+     and again by the sub-make the line starts. Each target belongs to one
+     relay in `%target_to_child`, so the first was never told its jobs
+     were done: the inner recipes ran twice, or smak never ended (by
+     timing, the hang mostly at -j1; `all: ; $(MAKE) l1`,
+     `l1: ; $(MAKE) l2`, with normal prerequisites only as well). The line
+     is now left to the sub-make it starts.
+  3. *Order-only behind a recipe-less normal prerequisite.* `out: tools`,
+     `tools: | bin/tool`: no job is sent for `tools`, and out's job did
+     not wait for bin/tool. The relay now sends the order-only
+     prerequisites of the recipe-less targets among a job's normal
+     prerequisites with the job.
+  4. *What a target exports.* The job server's workers run a relayed job
+     with the sub-make's environment (`CHILD_ENV`) and knew nothing of the
+     target's own: `mid: export Z = tsv` reached `$(Z)` in mid's recipe
+     and not `$$Z`. While 2 stood, a recipe `$(MAKE) prog` under
+     `debug: export CFLAGS = -g` still gave prog's recipes `$(CFLAGS)`,
+     through the expansion in place (and gave it them without the `export`
+     too, where make does not). The relay now sends the target's
+     `recipe_env` with the job (`CHILD_JOB_ENV` lines), so the recipe, the
+     sub-make it may start, and that sub-make's jobs see the value as in
+     make. A newline in such a value arrives as a space, as in the
+     `CHILD_ENV` lines.
+- **Mixed versions:** the `CHILD_JOB_ENV` lines travel before the job,
+  where a job server that does not know them (09187c3 or older, left
+  running across the update) skips them: the job then runs without the
+  target's exports, as before. For the `ORDER_ONLY` lines of 09187c3 see
+  the first item of the next entry.
+
+### Found on the way, not fixed (2026-12-17)
+
+Each reproduced at 09187c3 and after the fix above; GNU make 4.4.1 is the
+reference.
+
+- [ ] **A job server from before 09187c3, left running across the update,
+  fails a newer sub-make's jobs.** The `ORDER_ONLY <path>` lines stand
+  among a relayed job's flags, after `SUBMIT_JOB`, where an older job
+  server takes the first one for the command: "Cannot exec 'ORDER_ONLY':
+  Permission denied", `[out/a] Error 127`, for each job that has an
+  order-only prerequisite with a job. Seen with a 4a1099c job server and a
+  sub-make of 09187c3 or of this fix; the other pairs work (a 4a1099c
+  sub-make under a newer job server behaves as 4a1099c did). Until then:
+  stop the job servers after updating smak (`smak-attach --kill-all`).
+  Sent before the job, as `CHILD_JOB_ENV` is, an old job server would skip
+  the lines; the job server would have to go on reading 09187c3's form.
+- [ ] **Two sub-makes that submit the same target: smak never ends.**
+  ```
+  all: s1 s2
+  s1: ; @$(MAKE) --no-print-directory out/a
+  s2: ; @$(MAKE) --no-print-directory out/b
+  bin/tool: ; @sh -c 'sleep 0.5; mkdir -p bin; echo made > bin/tool'
+  out/a out/b: in.v | bin/tool ; @sh -c 'mkdir -p out; cat bin/tool > $@'
+  ```
+  `smak -j4 all` (and -j1) makes everything and then hangs; so do two
+  `$(MAKE) -C d ...` into the same directory. With `bin/tool` as a normal
+  prerequisite 4a1099c hangs the same way; with the `|` it failed first
+  (`cat: bin/tool: No such file`), so since 09187c3 this shape ends in the
+  hang instead of that error. Both relays submit `bin/tool`;
+  `%target_to_child` maps a target to one socket, so the completion is
+  credited to the second relay and the first waits for ever
+  (`check_child_completion`). Either credit every relay that submitted
+  the target (also where an up-to-date job is dropped), or do not queue a
+  second job for a target that has one pending and let the second relay
+  wait for the first job; a job of the second relay that depends on such
+  a target must then not take an old file of that name for done.
+- [ ] **A ring through a multi-target pattern rule in a relayed sub-make.**
+  `all: ; @$(MAKE) foo.a`, `%.a %.b: %.src`, `foo.src: foo.b`. make drops
+  `foo.b <- foo.src`, runs the group's recipe, then foo.src's, then the
+  group's again. 09187c3 hangs. Now the relay prints the "Circular" line
+  and usually ends, with the group's recipe run once, before foo.src is
+  made; a review run saw it hang in 5 of 16 tries. The group is submitted
+  as one job under one of its targets, with that target's prerequisites,
+  and the prerequisite is dropped for the other one only.
+- [ ] **A recipe-less normal prerequisite is not always seen through in a
+  relayed sub-make** (`$flatten` in `relay_to_job_server`):
+  `out: grp1 grp2`, `grp1: lib`, `grp2: lib`, `lib: x y` fails with "Job
+  '.../out' FAILED: dependency '.../lib' cannot be built" (a recipe-less
+  target met a second time is sent as itself); and `out: lib`,
+  `lib: lib/libx.a` runs out's recipe before lib/libx.a is made when a
+  directory `lib` exists. After a `|` both shapes are right.
+- [ ] **Under -j the status of a `$(MAKE)` line is not make's:**
+  after `-@$(MAKE) bad` (bad fails) the recipe goes on, as it should, but
+  the build ends with status 2 where make ignores the error;
+  `@$(MAKE) nosuchgoal` exits 0 and the recipe goes on, where make stops
+  with "No rule to make target". Without -j both are right.
+- [ ] **A goal that re-runs make for itself behind `ifeq ($(MAKELEVEL),0)`
+  never ends** (`all: ; @$(MAKE) all` at level 0, `all: ; @echo real`
+  below), with and without -j.
+- [ ] **A ring of prerequisites at the top level under -j** (`a: b`,
+  `b: c`, `c: a`, no sub-make) ends in "Recursion queuing ..." with a
+  traceback and status 2. Without -j smak runs the recipes in make's
+  order, without the "Circular" line.
+- [ ] **After a ring is cut, the automatic variables still name the
+  dropped prerequisite.** `a: a.in`, `a.in: a` with the recipe
+  `echo "[$<] [$^]"` for a.in: make prints `[] []`, smak `[a] [a]`,
+  without -j and in a relayed sub-make under -j (where the recipe is
+  expanded during the capture, before the relay looks for rings). `$?`
+  and `$|` likewise.
+- [ ] **The output of a redirected `$(MAKE)` line in a relayed sub-make
+  goes to the terminal.** `all: ; @$(MAKE) goal > sub.log 2>&1` inside a
+  sub-make under -j: goal's output is printed through the job server and
+  sub.log stays empty (09187c3 printed it twice). Without -j it is right.
+- [ ] **A chain of 120 targets** (`t120: t119`, ..., `t2: t1`, each with a
+  recipe): without -j smak warns "Maximum recursion depth (100) reached",
+  skips the recipes of t1..t20 and exits 0; under -j it stops with
+  "Recursion queuing ..." (in a relayed sub-make with "Deep recursion on
+  subroutine Smak::build_target") and status 2. A chain of 60 is right.
+- [ ] **`-k` given to a sub-make only is not honoured under -j.**
+  `all: ; @$(MAKE) -k sub`, `sub: bad other`: after `bad` fails the
+  job-master stops ("Waiting for unfinished jobs....") and `other` is made
+  only if it was already running. make runs `other` and reports
+  "Target 'sub' not remade because of errors." Where the failing and the
+  good goal each stand behind a `$(MAKE) goal` line of their own
+  (`s1: ; $(MAKE) bad`, `s2: s1x ; $(MAKE) good`), 09187c3 often made
+  `good` all the same, the outer relay having queued it through the
+  expansion in place (5 of 8 runs at -j4); since the fix above it does
+  not (0 of 8).
+- [ ] **A prerequisite written `./name` is not matched to the rule for
+  `name`**: `out: | ./bin/tool` with a rule `bin/tool:` gives "No rule to
+  make target './bin/tool', needed by 'out'" (without -j too).
+- [ ] **`.SECONDEXPANSION`: `$$(@D)` after the `|` expands empty.**
+  `obj/a.o: a.c | $$(@D)/.dir` with `%/.dir: ; mkdir -p $(@D); touch $@`
+  runs the recipe for `/.dir` ("touch: cannot touch '/.dir'").
+- [ ] **Without -j a stale order-only prerequisite of an up-to-date target
+  is not remade.** `out/a: in.v | bin/tool`, `bin/tool: t.o`, t.o newer
+  than bin/tool, out/a up to date: make remakes bin/tool, smak says
+  "Nothing to be done for 'all'". With -j smak prints that line and then
+  remakes it.
+- [ ] **`smak -n` does not go into a sub-make**: for
+  `all: ; @$(MAKE) sub` make -n prints sub's commands, smak -n prints the
+  `$(MAKE)` line only (with and without -j).
+- [ ] **A shipped intermediate older than its source, found through
+  VPATH, is used as it is.** VPATH dir holds `src/lexer.l` and an older
+  `src/lexer.c`; `.l.c` and `.c.o` suffix rules. make remakes
+  `src/lexer.c` in the build directory and compiles that; smak compiles
+  the old one from the VPATH directory (under -j it also runs the `.l.c`
+  recipe and then removes its output).
+- [ ] **A test whose smak hangs leaves the job server behind.** The tests
+  run `timeout N $SMAK ...`; the timeout kills the client only, and the
+  server, workers and sub-makes stay (their directory is then deleted by
+  the test's trap). House style of the suite, seen on mutants of the fix
+  above.
+
 ### Two-step suffix rules with VPATH or `-f dir/Makefile`; order-only prerequisites of a relaying sub-make under -j — FIXED 2026-12-17
 
 - [x] **Found by the claude on P620A (2026-12-17)** building nvc from scratch
@@ -779,7 +949,7 @@ with smak as its make program. Fixed, test `test/test_cmake_package_helpers.sh`:
   --disable-maintainer-mode && smak -j16` (or `make -j16`). It is timing
   dependent; `rm -rf lib/std.08 lib/sv2vhdl/SV2VHDL.FUSE_PKG*
   lib/sv2vhdl/SV2VHDL.LOGIC3DW_PKG*` and rebuild to retry.
-- **nvc side fixed 2026-12-17** (nvc be11f7190, found on P620A): FUSE_PKG,
+- **nvc side fixed 2026-12-17** (nvc 42a95e2b2, found on P620A): FUSE_PKG,
   LOGIC3DW_PKG, LOGIC3D_TYPES_PKG (math_real), SV_BUFIF0 and SV_PULLUP now
   name every package they use; a fresh `make -j20 everything` passes (it
   failed at LOGIC3DW_PKG before).  The smak checks wanted above are still open.

@@ -2350,6 +2350,30 @@ sub relay_to_job_server {
                 } @_;
             };
             @deps = $flatten->(@deps);
+            # Order-only prerequisites this sub-make has a job for (nvc's
+            # `lib/std/X: x.vhd | bin/nvc`): the job waits for them, whether
+            # or not their file exists (an out-of-date bin/nvc relinks first;
+            # the job server decides whether that job runs).  A recipe-less
+            # one stands for everything it depends on, order-only or not.  One
+            # with no job here (exists, only .PHONY, or no rule) is not sent:
+            # nothing would ever make it and the job would wait forever.
+            my @order_only;
+            {
+                my %seen_oo;
+                my $walk;
+                $walk = sub {
+                    for my $p (@_) {
+                        next if $seen_oo{$p}++;
+                        my $ci = $capture_targets->{$p} or next;
+                        if ((($ci->{expanded_rule} || $ci->{rule} || '') =~ /\S/)) {
+                            push @order_only, $p;
+                        } else {
+                            $walk->(@{$ci->{deps} || []}, @{$ci->{order_only} || []});
+                        }
+                    }
+                };
+                $walk->(@{$info->{order_only} || []});
+            }
             # A missing prerequisite with no rule body (`FORCE:`) is not sent:
             # no job would make it. As in make, it makes this target's recipe
             # run every time; what depends on the target is then judged by
@@ -2380,6 +2404,7 @@ sub relay_to_job_server {
                 };
                 $target   = $rerel->($target);
                 @deps     = map { $rerel->($_) } @deps;
+                @order_only = map { $rerel->($_) } @order_only;
                 @siblings = map { $rerel->($_) } @siblings;
             }
             warn "Child smak submitting: $target (exec_dir=$exec_dir, deps=" . scalar(@deps) . ", siblings=" . scalar(@siblings) . ")\n" if $ENV{SMAK_DEBUG};
@@ -2403,6 +2428,7 @@ sub relay_to_job_server {
             # `$(MAKE) $@ BUILD_DIR=..`; judged by its file it was skipped
             # and a touched source was never recompiled)
             print $sock "PHONY\n" if $phony_target;
+            print $sock "ORDER_ONLY $_\n" for @order_only;
             print $sock "INTERMEDIATE\n" if $intermediate;
             print $sock "ALWAYS\n" if $forced && !$phony_target;
             print $sock "COMMAND_LINES " . scalar(@cmd_lines) . "\n";
@@ -7548,10 +7574,10 @@ sub can_build_from_suffix_rule {
                 # Check if source exists via VPATH
                 use Cwd 'getcwd';
                 my $cwd = getcwd();
+                # resolve_vpath gives an absolute path or one relative to the
+                # cwd (as make's: `-f build/Makefile` looks in the cwd)
                 my $resolved = resolve_vpath($source, $cwd);
-                use File::Basename;
-                my $makefile_dir = dirname($makefile);
-                my $source_path = "$makefile_dir/$resolved";
+                my $source_path = $resolved =~ m{^/} ? $resolved : "$cwd/$resolved";
 
                 if (-f $source_path) {
                     # Source file exists, we can build target
@@ -8483,6 +8509,7 @@ sub build_target {
         }
         $capture_targets->{$target} = {
             deps => [@deps],
+            order_only => [@order_only_prereqs],
             rule => $rule || '',
             exec_dir => $cwd,
             siblings => [@siblings],
@@ -19448,7 +19475,9 @@ sub run_job_master {
                     my $cmd_header = defined $sib_header && $sib_header =~ /^SIBLINGS/ ? <$socket> : $sib_header;
                     chomp $cmd_header if defined $cmd_header;
                     my ($child_phony, $child_intermediate, $child_always) = (0, 0, 0);
-                    while (defined $cmd_header && $cmd_header =~ /^(PHONY|INTERMEDIATE|ALWAYS)$/) {
+                    my @order_only;
+                    while (defined $cmd_header && $cmd_header =~ /^(PHONY|INTERMEDIATE|ALWAYS|ORDER_ONLY (.+))$/) {
+                        push @order_only, $2 if defined $2;
                         $child_phony = 1 if $1 eq 'PHONY';
                         $child_always = 1 if $1 eq 'ALWAYS';
                         $child_intermediate = 1 if $1 eq 'INTERMEDIATE';
@@ -19488,6 +19517,8 @@ sub run_job_master {
                                       ? "$exec_dir/$_" : $_ } @deps;
                         @siblings = map { ($_ !~ m{^/} && $exec_dir ne '.' && $exec_dir ne '')
                                       ? "$exec_dir/$_" : $_ } @siblings;
+                        @order_only = map { ($_ !~ m{^/} && $exec_dir ne '.' && $exec_dir ne '')
+                                      ? "$exec_dir/$_" : $_ } @order_only;
 
                         # Each sub-make runs its goals anew (make would): a target
                         # completed earlier for another relay (redis runs
@@ -19515,12 +19546,13 @@ sub run_job_master {
                             # Jobs this relay already queued may depend on it
                             for my $qj (@job_queue) {
                                 next unless $qj->{from_child} && ($target_to_child{$qj->{target}} // 0) == $socket;
-                                for my $d (@{$qj->{deps} || []}) {
+                                for my $d (@{$qj->{deps} || []}, @{$qj->{order_only_deps} || []}) {
                                     $d = $inner if $d eq $orig;
                                 }
                             }
                         }
                         @deps = map { $alias->{$_} // $_ } @deps;
+                        @order_only = map { $alias->{$_} // $_ } @order_only;
 
                         # Track this job belongs to this child socket
                         $child_job_targets{$socket}{$target} = 1;
@@ -19546,6 +19578,7 @@ sub run_job_master {
                             exec_dir => $exec_dir,
                             command => $command,
                             deps => \@deps,
+                            order_only_deps => \@order_only,
                             siblings => \@siblings,
                             layer => 0,
                             from_child => 1,
@@ -19648,7 +19681,7 @@ sub run_job_master {
                     # other child jobs processed in arbitrary hash-key order.
                     # First pass: assign initial layers
                     for my $job (@child_jobs) {
-                        my $layer = compute_target_layer($job->{deps});
+                        my $layer = compute_target_layer([@{$job->{deps}}, @{$job->{order_only_deps} || []}]);
                         $job->{layer} = $layer;
                         $target_layer{$job->{target}} = $layer;
                     }
@@ -19657,7 +19690,7 @@ sub run_job_master {
                     while ($layer_changed) {
                         $layer_changed = 0;
                         for my $job (@child_jobs) {
-                            my $new_layer = compute_target_layer($job->{deps});
+                            my $new_layer = compute_target_layer([@{$job->{deps}}, @{$job->{order_only_deps} || []}]);
                             if ($new_layer != $job->{layer}) {
                                 $job->{layer} = $new_layer;
                                 $target_layer{$job->{target}} = $new_layer;
@@ -19730,7 +19763,7 @@ sub run_job_master {
                         $more = 0;
                         for my $job (@child_jobs) {
                             next unless $needs_build{$job->{target}};
-                            for my $dep (@{$job->{deps}}) {
+                            for my $dep (@{$job->{deps}}, @{$job->{order_only_deps} || []}) {
                                 next unless $intermediate_jobs{$dep} && $child_by_target{$dep} && !$needs_build{$dep};
                                 my $dp = $dep =~ m{^/} ? $dep : "$job->{exec_dir}/$dep";
                                 next if -e $dp;
@@ -19848,6 +19881,16 @@ sub run_job_master {
                             $all_ok = 0;
                             last;
                         }
+                    }
+                    # order-only ones: made in this build, or there with no
+                    # job queued or running for them
+                    for my $dep (@{$qj->{order_only_deps} || []}) {
+                        last unless $all_ok;
+                        my $ip = $in_progress{$dep} // '';
+                        next if $ip eq 'done' || exists $phony_ran_this_session{$dep};
+                        $all_ok = 0 if $ip ne ''
+                            || !-e ($dep =~ m{^/} ? $dep : "$qj->{exec_dir}/$dep")
+                            || grep { $_->{target} eq $dep } @job_queue;
                     }
                     next unless $all_ok;
                     unshift @pre_exec_indices, $qi;  # reverse order for safe splice

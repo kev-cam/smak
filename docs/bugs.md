@@ -5,6 +5,53 @@ hypothesis. Tick off (replace `- [ ]` with `- [x]`) when fixed.
 
 ## Open
 
+### Two-step suffix rules with VPATH or `-f dir/Makefile`; order-only prerequisites of a relaying sub-make under -j — FIXED 2026-12-17
+
+- [x] **Found by the claude on P620A (2026-12-17)** building nvc from scratch
+  with smak 4a1099c, then a review of its patch:
+  - `.l -> .c -> .o` suffix rules found no source when VPATH (or `vpath`)
+    was absolute, or when the makefile was read with `-f build/Makefile`:
+    `can_build_from_suffix_rule` joined the cwd-relative result of
+    resolve_vpath to the makefile's directory.  nvc's src/lexer.o was
+    "up to date" and never made.  Now it is joined to the cwd, as make does.
+  - A sub-make that relays its jobs to the job server sent no order-only
+    prerequisites, so under -j (and -j1 through the relay) nvc's
+    `lib/std/X: x.vhd | bin/nvc` ran before bin/nvc existed.  The relay now
+    sends `ORDER_ONLY <path>` for each order-only prerequisite it has a job
+    for, whether or not its file exists (an out-of-date bin/nvc relinks
+    first); a recipe-less one stands for what it depends on.  One with no
+    job (it exists, is only .PHONY, or has no rule) is not sent, so nothing
+    waits for a job that never comes.  The job server counts them in the
+    layers, renames them with the sub-make alias (`$(MAKE) $@` inside its
+    own target), makes missing intermediates among them, and its builtin
+    pre-execution (`mkdir out/sub` with `| out`) waits for them.
+  - Cases: /tmp/smak-test/oo/cases.sh and vpath.sh (MAKE JOBS) at the time;
+    GNU make, and smak -j1/-j8, pass all of them.
+
+### A suffix rule whose source is made by a pattern rule is not chained
+
+- [ ] **Symptom (review, 2026-12-17):** `.c.o:` in the makefile and
+  `%.c: %.l` to make lexer.c: smak decides the suffix rule does not apply
+  (can_build_from_suffix_rule follows only suffix rules), falls back to the
+  built-in `%.o: %.c` and runs `cc -c` instead of the makefile's recipe.
+  GNU make uses `.c.o`.  With or without VPATH.
+
+### As CMAKE_MAKE_PROGRAM, smak fails FetchContent's sub-build
+
+- [ ] **Symptom (P620A, 2026-12-17):** `cmake -DCMAKE_MAKE_PROGRAM=smak`
+  on a project using FetchContent stops with "No rule to make target
+  ...-populate-update".  Repro (5 lines):
+  ```
+  cmake_minimum_required(VERSION 3.20)
+  project(p NONE)
+  include(FetchContent)
+  FetchContent_Declare(dep GIT_REPOSITORY file:///tmp/fc/dep GIT_TAG v1)
+  FetchContent_MakeAvailable(dep)
+  ```
+  with a git repo at /tmp/fc/dep tagged v1.
+- Also from P620A: do not run smak's test suite beside a smak build;
+  test_server_reuse runs `smak-attach --kill-all`.
+
 ### Verilator model makefiles: indented rules, nested includes, VPATH in includes, prerequisite-less pattern recipes (-j deadlock), `$<`, `$|`, `--version`, target-specific export — FIXED 2026-12-07
 
 - [x] **FIXED (2026-12-07):** a line indented with spaces is read as an
@@ -732,7 +779,11 @@ with smak as its make program. Fixed, test `test/test_cmake_package_helpers.sh`:
   --disable-maintainer-mode && smak -j16` (or `make -j16`). It is timing
   dependent; `rm -rf lib/std.08 lib/sv2vhdl/SV2VHDL.FUSE_PKG*
   lib/sv2vhdl/SV2VHDL.LOGIC3DW_PKG*` and rebuild to retry.
-- **Fix on the nvc side** (separate): both packages use ieee, so add to the
+- **nvc side fixed 2026-12-17** (nvc be11f7190, found on P620A): FUSE_PKG,
+  LOGIC3DW_PKG, LOGIC3D_TYPES_PKG (math_real), SV_BUFIF0 and SV_PULLUP now
+  name every package they use; a fresh `make -j20 everything` passes (it
+  failed at LOGIC3DW_PKG before).  The smak checks wanted above are still open.
+- **Fix on the nvc side** (as first proposed): both packages use ieee, so add to the
   dependency block of `lib/sv2vhdl/Makemodule.am`:
   `lib/sv2vhdl/SV2VHDL.FUSE_PKG: lib/ieee.08/IEEE.STD_LOGIC_1164` and
   `lib/sv2vhdl/SV2VHDL.LOGIC3DW_PKG: lib/ieee.08/IEEE.STD_LOGIC_1164
